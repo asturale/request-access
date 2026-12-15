@@ -9,6 +9,7 @@ page that opens from Telegram, and the secret goes only to that one request.
 request-access vault run cloudflare -r "update DNS" -- ./update-dns.sh   # gets $CF_TOKEN
 request-access vault get github -r "push release" | gh auth login --with-token
 request-access vault run github --hold 30m -- git push   # held for this session, see Holds
+request-access vault call cloudflare -r "add record" --body rec.json POST /zones/Z/dns_records   # see Calls
 ```
 
 ## How it works
@@ -85,6 +86,58 @@ What a hold costs: while it lasts, any process of that user in that session
 (or anything that can act as that user, see below) can get the secret
 without you typing the password. You see it happen, and can revoke it, but
 only after the fact. Use holds for a work session, not for unattended jobs.
+
+## Calls
+
+A secret can also be stored so that it is **never handed out**: the agent
+makes the HTTP call itself, with the secret as a bearer token, and the
+caller gets only the response. You approve one call, not the secret.
+
+```sh
+cat > cf-policy.json <<'EOF'
+{"base": "https://api.cloudflare.com/client/v4",
+ "allow": ["GET /zones/**", "POST /zones/ZONE_ID/dns_records",
+           "PATCH /zones/ZONE_ID/dns_records/*", "DELETE /zones/ZONE_ID/dns_records/*"]}
+EOF
+request-access vault add cloudflare --users alice --policy cf-policy.json   # token on stdin
+
+request-access vault call cloudflare -r "add demo record" --body - POST /zones/ZONE_ID/dns_records <<'EOF'
+{"type": "A", "name": "demo", "content": "192.0.2.1", "ttl": 300}
+EOF
+```
+
+- **The policy** says where calls go (`base`, https only: over plain http,
+  even to this machine, whoever gets the port first would receive the
+  secret) and which calls are allowed: `METHOD /path`, where `*` is
+  one path segment and a final `**` any number of them. Paths are letters,
+  digits and `. _ ~ -` between slashes, plus an optional query; `.` and `..`
+  segments are refused. The rules cover method and path only: the query and
+  the body are yours to read before you approve.
+- **The policy is sealed with the secret**: it is part of the box's
+  authenticated data (`secrets-vault secret v2`). Change or drop it in the
+  file and the page can no longer open the secret, so nothing is called.
+  Such a secret also cannot be released by `vault run` or `vault get`.
+- **The approver sees the call**: Telegram shows the method, path and the
+  start of the body; the page shows the full URL, the body and the allowed
+  rules. The host signs the policy and the call with the request; the page
+  checks both against the policy and seals the secret for this call only
+  (`secrets-vault call v1`, with the call's hash). The agent opens it only
+  for the call it built itself.
+- **The agent** checks the call against the policy before it asks you (a
+  call outside it never reaches you), follows no redirects, gives up after
+  30 seconds, and returns at most 1 MiB of response, with any copy of the
+  secret in it replaced by `[REDACTED]` (only exact copies: an API that
+  echoes the token encoded would pass it on, so do not allow such calls). `vault call` prints the body and
+  fails on an HTTP status of 400 or more.
+- **Not yet**: holds for calls (every call is approved), and auth other
+  than `Authorization: Bearer`.
+
+What it protects that `vault run` does not: the caller, and every other
+process of that user, never holds the secret, so it cannot be copied or
+reused for anything you did not see. What it does not: root on the host can
+still read the secret from the agent while the call is made (see the threat
+model). Re-adding a secret with a tighter policy does not stop root from
+putting back the old file with the looser one; rotate the secret too.
 
 ## Remember on this device
 
@@ -164,7 +217,8 @@ What it does not protect:
   token with *Workers Scripts: Edit*, including the one `setup --update`
   uses) off your servers, or in the vault itself. Protect your Cloudflare
   account with a passkey or security key.
-- **A released secret** goes to the requesting process. Root on that server
+- **A released secret** goes to the requesting process (for a call: to the
+  agent, which makes the call; see Calls). Root on that server
   at that moment, or another process of the same user, can read it from the
   process's memory or environment. The vault limits *when* and *how often* a
   secret is exposed, not what happens to it after you release it.
@@ -184,7 +238,7 @@ What it does not protect:
 | POST | `/v1/vault/trust` | host | `{nonce}` → `{id, expires}`; link to trust this host |
 | GET | `/v1/vault/init/<id>?wait=N`, `/v1/vault/trust/<id>?wait=N` | host | `{status, key?}` |
 | GET | `/v1/vault/key` | host | `{key, fingerprint}`, for `vault pin` |
-| POST | `/v1/vault/request` | host | `{name, user, reason, detail, box, reply_key, vault_key, nonce, sig, hold?}` → `{id, expires}` |
+| POST | `/v1/vault/request` | host | `{name, user, reason, detail, box, reply_key, vault_key, nonce, sig, hold?, policy?, call?}` → `{id, expires}` |
 | GET | `/v1/vault/request/<id>?wait=N` | host | `{status, sealed?}`; `sealed` is delivered once |
 | POST | `/v1/vault/held/<id>` | host | `{reason, detail, nonce}` → `{status: held\|revoked\|expired}`; reports a reuse (silent message with Revoke) |
 | GET | `/vault/(setup\|trust\|release)/<id>` | none | the vault page |
@@ -200,13 +254,18 @@ data: `secrets-vault secret v1\n<host>\n<name>` for a stored secret (whose
 plaintext is a 32-byte salt followed by the secret) and
 `secrets-vault release v1\n<nonce>\n<name>` for a released one, or
 `secrets-vault release v2\n<nonce>\n<name>\n<hold>` for one the approver
-agreed to let the host hold.
+agreed to let the host hold. A secret with a policy is stored with
+`secrets-vault secret v2\n<host>\n<name>\n<policy>` and released for a call
+with `secrets-vault call v1\n<nonce>\n<name>\n<base64url(SHA-256(call))>`.
 
 The request signature (Ed25519, host key) covers length-prefixed lines
 (`<byte length>:<value>\n`) of `secrets-vault request v1`, host, user,
 name, reason, detail, reply key, nonce and base64url(SHA-256(`epk.iv.ct`)).
 A request that asks for a hold starts with `secrets-vault request v2` and
-has the hold terms, `idle=<seconds>,max=<seconds>`, as a last line.
+has the hold terms, `idle=<seconds>,max=<seconds>`, as a last line. A
+request for a call starts with `secrets-vault request v3` and has the policy
+and the call as the last two lines, each as the exact JSON sent (`policy` as
+stored in the secret's file, `call` as `{"method", "path", "body"?}`).
 
 The locked vault key is `{kdf: "pbkdf2-sha256", iter, salt, iv, ct}`: AES-256-GCM
 over the JSON `{"key": <PKCS#8 private key>, "hosts": {<name>: <Ed25519 key>}}`,

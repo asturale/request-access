@@ -40,11 +40,13 @@ WantedBy=multi-user.target
 
 func cmdVault(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: vault init|pin|add|list|remove|agent|install|run|get|forget")
+		return errors.New("usage: vault init|pin|add|list|remove|agent|install|run|get|call|forget")
 	}
 	switch args[0] {
 	case "run":
 		return vaultRun(args[1:])
+	case "call":
+		return vaultCall(args[1:])
 	case "get":
 		fs := flag.NewFlagSet("vault get", flag.ExitOnError)
 		reason := fs.String("r", "", "why you need it (shown to the approver)")
@@ -117,16 +119,27 @@ func cmdVault(args []string) error {
 		fs := flag.NewFlagSet("vault add", flag.ExitOnError)
 		users := fs.String("users", "", "who may ask for it: user names and @groups, comma separated")
 		env := fs.String("env", "", "variable name for 'vault run' (default SECRET)")
+		policyFile := fs.String("policy", "", "JSON file with the calls the secret may be used for; it is then only used by 'vault call' (see docs/VAULT.md)")
 		name, rest := splitName(args[1:])
 		fs.Parse(rest)
 		if name == "" {
-			return errors.New("usage: vault add NAME --users U[,@GROUP] [--env VAR]  (secret on stdin)")
+			return errors.New("usage: vault add NAME --users U[,@GROUP] [--env VAR | --policy FILE]  (secret on stdin)")
+		}
+		policy := ""
+		if *policyFile != "" {
+			data, err := os.ReadFile(*policyFile)
+			if err != nil {
+				return err
+			}
+			if policy, err = vault.ParsePolicy(data); err != nil {
+				return err
+			}
 		}
 		value, err := readSecret()
 		if err != nil {
 			return err
 		}
-		s, err := vault.Add(name, splitList(*users), *env, value)
+		s, err := vault.Add(name, splitList(*users), *env, policy, value)
 		if err != nil {
 			return err
 		}
@@ -141,11 +154,13 @@ func cmdVault(args []string) error {
 			fmt.Println("No secrets stored. Add one with: vault add NAME --users USER")
 		}
 		for _, s := range secrets {
-			env := s.Env
-			if env == "" {
-				env = "SECRET"
+			use := "$" + s.Env
+			if s.Policy != "" {
+				use = "calls only"
+			} else if s.Env == "" {
+				use = "$SECRET"
 			}
-			fmt.Printf("%-24s $%-20s %s  (added %s)\n", s.Name, env, strings.Join(s.Users, ","), time.Unix(s.Added, 0).Format("2006-01-02"))
+			fmt.Printf("%-24s %-21s %s  (added %s)\n", s.Name, use, strings.Join(s.Users, ","), time.Unix(s.Added, 0).Format("2006-01-02"))
 		}
 		return nil
 	case "remove":
@@ -209,6 +224,42 @@ func vaultRun(args []string) error {
 		}
 	}
 	return syscall.Exec(bin, cmd, append(environ, v+"="+string(value)))
+}
+
+// vaultCall asks the agent to make one HTTP call with a call-only secret.
+// The response body goes to stdout; an HTTP error status fails the command.
+func vaultCall(args []string) error {
+	fs := flag.NewFlagSet("vault call", flag.ExitOnError)
+	reason := fs.String("r", "", "why (shown to the approver)")
+	bodyFile := fs.String("body", "", "file with the JSON request body, - for stdin")
+	name, rest := splitName(args)
+	fs.Parse(rest)
+	if name == "" || fs.NArg() != 2 {
+		return errors.New("usage: vault call NAME [-r REASON] [--body FILE|-] METHOD /PATH[?QUERY]")
+	}
+	c := &vault.Call{Method: strings.ToUpper(fs.Arg(0)), Path: fs.Arg(1)}
+	if *bodyFile != "" {
+		var data []byte
+		var err error
+		if *bodyFile == "-" {
+			data, err = io.ReadAll(io.LimitReader(os.Stdin, 8<<10+1))
+		} else {
+			data, err = os.ReadFile(*bodyFile)
+		}
+		if err != nil {
+			return err
+		}
+		c.Body = string(data)
+	}
+	status, body, err := vault.CallWith(name, *reason, c)
+	if err != nil {
+		return err
+	}
+	os.Stdout.Write(body)
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
 }
 
 const holdHelp = "ask the approver to let the agent hold the secret for this session, for this long between uses (e.g. 30m; capped by the server)"

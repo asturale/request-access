@@ -34,7 +34,12 @@ const hkdfInfo = "secrets-vault v1"
 // SecretAAD and ReleaseAAD bind a ciphertext to what it is for, so a box
 // cannot be passed off as another server's secret, another secret, or be
 // delivered to another request.
-func SecretAAD(host, name string) []byte {
+// A secret with a call policy is sealed with the policy too (v2), so the
+// policy cannot be changed or dropped without the box failing to open.
+func SecretAAD(host, name, policy string) []byte {
+	if policy != "" {
+		return []byte("secrets-vault secret v2\n" + host + "\n" + name + "\n" + policy)
+	}
 	return []byte("secrets-vault secret v1\n" + host + "\n" + name)
 }
 
@@ -63,11 +68,15 @@ func HoldTerms(idle, max int64) string {
 // vault key, so the Worker cannot change who receives the secret, or what
 // the approver is shown. Fields are length-prefixed, so none can spill into
 // the next. A request that asks for a hold (hold != "") is a v2 message
-// with the hold terms as an extra field; without one it stays v1.
-func RequestMessage(host, user, name, reason, detail, replyKey, nonce string, box *Box, hold string) []byte {
+// with the hold terms as an extra field; a request for a call (call != "")
+// is v3, with the policy and the call (JSON) as extra fields; otherwise v1.
+func RequestMessage(host, user, name, reason, detail, replyKey, nonce string, box *Box, hold, policy, call string) []byte {
 	h := sha256.Sum256([]byte(box.EPK + "." + box.IV + "." + box.CT))
 	fields := []string{"secrets-vault request v1", host, user, name, reason, detail, replyKey, nonce, b64.EncodeToString(h[:])}
-	if hold != "" {
+	if call != "" {
+		fields[0] = "secrets-vault request v3"
+		fields = append(fields, policy, call)
+	} else if hold != "" {
 		fields[0] = "secrets-vault request v2"
 		fields = append(fields, hold)
 	}

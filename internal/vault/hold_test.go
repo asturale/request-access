@@ -129,11 +129,11 @@ func TestSessionScope(t *testing.T) {
 
 func TestRequestMessageVersions(t *testing.T) {
 	box := &Box{V: 1, EPK: "e", IV: "i", CT: "c"}
-	v1 := RequestMessage("h", "u", "n", "r", "d", "k", "nonce", box, "")
+	v1 := RequestMessage("h", "u", "n", "r", "d", "k", "nonce", box, "", "", "")
 	if !bytes.HasPrefix(v1, []byte("24:secrets-vault request v1\n")) {
 		t.Fatalf("v1: %q", v1)
 	}
-	v2 := RequestMessage("h", "u", "n", "r", "d", "k", "nonce", box, "idle=1800,max=14400")
+	v2 := RequestMessage("h", "u", "n", "r", "d", "k", "nonce", box, "idle=1800,max=14400", "", "")
 	if !bytes.HasPrefix(v2, []byte("24:secrets-vault request v2\n")) || !bytes.HasSuffix(v2, []byte("\n19:idle=1800,max=14400\n")) {
 		t.Fatalf("v2: %q", v2)
 	}

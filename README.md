@@ -215,6 +215,7 @@ request-access vault init                                   # once: create the v
 request-access vault add cloudflare --users alice --env CF_TOKEN   # secret on stdin
 request-access vault run cloudflare -r "update DNS" -- ./update-dns.sh
 request-access vault run github --hold 30m -- git push   # approver may let the agent hold it a while
+request-access vault call cloudflare --body rec.json POST /zones/Z/dns_records   # agent calls the API; the secret is never handed out
 ```
 
 See [docs/VAULT.md](docs/VAULT.md), including what it does not protect.
