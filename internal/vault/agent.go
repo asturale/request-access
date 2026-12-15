@@ -68,11 +68,11 @@ type AgentAnswer struct {
 }
 
 const (
-	maxPendingPerUser = 3    // open requests per local user
-	maxConnections    = 32   // connections served at once
+	maxPendingPerUser = 3        // open requests per local user
+	maxConnections    = 32       // connections served at once
 	maxRequestBytes   = 64 << 10 // one request line (a call carries up to 8 KiB of body, escaped up to sixfold)
-	maxReason         = 200  // characters
-	maxDetail         = 256  // characters
+	maxReason         = 200      // characters
+	maxDetail         = 256      // characters
 )
 
 // Agent serves secret requests from local users. It runs as root because it
