@@ -1327,7 +1327,8 @@ function parseHold(h) {
 
 // A call as the host signs it (Call in internal/vault/call.go), as JSON.
 function callOf(s) {
-  const c = typeof s === 'string' && s.length <= 12000 ? parseJson(s) : null;
+  // 8 KiB of body, escaped at worst sixfold, plus path.
+  const c = typeof s === 'string' && s.length <= 52000 ? parseJson(s) : null;
   if (!c || typeof c.method !== 'string' || typeof c.path !== 'string' || (c.body !== undefined && typeof c.body !== 'string')) {
     throw new HttpError(400, 'bad call');
   }
@@ -2070,7 +2071,9 @@ async function releaseSecret(vault, password, info, hold) {
       if (call.error) { fact(t.call_label, info.call); }
       else {
         fact(t.call_label, call.method + ' ' + call.url);
-        if (call.body) { var pretty = call.body; try { pretty = JSON.stringify(JSON.parse(call.body), null, 2); } catch (e) {} fact(t.body, pretty); }
+        // Pretty-printed only if that shows exactly what is sent: duplicate
+        // keys or lossy numbers would otherwise hide what the API reads.
+        if (call.body) { var pretty = call.body; try { var j = JSON.parse(call.body); if (JSON.stringify(j) === call.body) pretty = JSON.stringify(j, null, 2); } catch (e) {} fact(t.body, pretty); }
       }
     }
     if (KIND === 'release') {

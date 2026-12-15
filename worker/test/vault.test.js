@@ -7,11 +7,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { Miniflare } from 'miniflare';
 
 const BIN = new URL('./bin/request-access', import.meta.url).pathname;
@@ -107,6 +108,11 @@ async function settled(prev) {
 }
 
 before(async () => {
+  // A test API for calls, which must be https: the agent trusts only its certificate.
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+    '-keyout', path.join(tmp, 'api.key'), '-out', path.join(tmp, 'api.crt')], { stdio: 'ignore' });
+  web1.SSL_CERT_FILE = path.join(tmp, 'api.crt');
   tg = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -484,7 +490,7 @@ test('hold: the Worker refuses bad terms and reports for unknown holds', async (
 
 test('call: the agent makes the call; the caller gets the response, never the secret', async () => {
   const hits = [];
-  const api = http.createServer((req, res) => {
+  const api = https.createServer({ key: fs.readFileSync(path.join(tmp, 'api.key')), cert: fs.readFileSync(path.join(tmp, 'api.crt')) }, (req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
@@ -497,7 +503,7 @@ test('call: the agent makes the call; the caller gets the response, never the se
   await new Promise((r) => api.listen(0, '127.0.0.1', r));
   after(() => api.close());
   const policy = path.join(tmp, 'cf-policy.json');
-  fs.writeFileSync(policy, JSON.stringify({ base: `http://127.0.0.1:${api.address().port}/client/v4`, allow: ['GET /zones/**', 'POST /zones/z1/dns_records'] }));
+  fs.writeFileSync(policy, JSON.stringify({ base: `https://127.0.0.1:${api.address().port}/client/v4`, allow: ['GET /zones/**', 'POST /zones/z1/dns_records'] }));
   let r = await run(web1, ['vault', 'add', 'cf', '--users', ME, '--policy', policy], 'cf-token-xyz\n');
   assert.equal(r.code, 0, r.stderr);
   assert.match((await run(web1, ['vault', 'list'])).stdout, /cf\s+calls only/);

@@ -70,7 +70,7 @@ type AgentAnswer struct {
 const (
 	maxPendingPerUser = 3    // open requests per local user
 	maxConnections    = 32   // connections served at once
-	maxRequestBytes   = 32 << 10 // one request line (a call carries up to 8 KiB of body)
+	maxRequestBytes   = 64 << 10 // one request line (a call carries up to 8 KiB of body, escaped up to sixfold)
 	maxReason         = 200  // characters
 	maxDetail         = 256  // characters
 )
@@ -262,9 +262,9 @@ func (a *Agent) call(reply func(AgentAnswer), username string, s *Secret, req *A
 		fail("%v", err) // refused here, the approver is not asked
 		return
 	}
-	call, _ := json.Marshal(req.Call)
+	call := CallJSON(req.Call)
 	a.Logf("vault: %s asks to call %s %s with %q (reason %q)", username, req.Call.Method, req.Call.Path, s.Name, reason)
-	value, _, _, err := Request(s, username, reason, detail, "", string(call))
+	value, _, _, err := Request(s, username, reason, detail, "", call)
 	if err != nil {
 		fail("%v", err)
 		return

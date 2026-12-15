@@ -61,20 +61,21 @@ func TestParsePolicyRefuses(t *testing.T) {
 		`{"base":"https://api.example.com","allow":["GET x"]}`,
 		`{"base":"https://api.example.com","allow":["ANY /x"]}`,
 		`{"base":"https://api.example.com","allow":["GET /x"],"extra":1}`,
+		`{"base":"https://api.example.com/v1?","allow":["GET /x"]}`,
+		`{"base":"https://api.example.com/v1#","allow":["GET /x"]}`,
+		`{"base":"http://127.0.0.1:8080","allow":["GET /x"]}`,
+		`{"base":"http://localhost","allow":["GET /x"]}`,
 	} {
 		if _, err := ParsePolicy([]byte(s)); err == nil {
 			t.Errorf("accepted %s", s)
 		}
-	}
-	if _, err := ParsePolicy([]byte(`{"base":"http://127.0.0.1:8080","allow":["GET /x"]}`)); err != nil {
-		t.Errorf("loopback http: %v", err)
 	}
 }
 
 func TestDo(t *testing.T) {
 	var got *http.Request
 	var gotBody string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
@@ -85,6 +86,8 @@ func TestDo(t *testing.T) {
 		w.Write([]byte(`{"token":"` + strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") + `"}`))
 	}))
 	defer srv.Close()
+	callTransport = srv.Client().Transport
+	defer func() { callTransport = nil }()
 	p := &Policy{Base: srv.URL, Allow: []string{"POST /records", "GET /redirect"}}
 	status, body, err := p.Do(&Call{Method: "POST", Path: "/records?x=1", Body: `{"a":1}`}, []byte("tok-123"))
 	if err != nil || status != 200 {
@@ -102,6 +105,12 @@ func TestDo(t *testing.T) {
 	}
 	if _, _, err := p.Do(&Call{Method: "GET", Path: "/records"}, []byte("tok-123")); err == nil {
 		t.Fatal("call outside the policy made")
+	}
+}
+
+func TestCallJSON(t *testing.T) {
+	if got := CallJSON(&Call{Method: "POST", Path: "/x", Body: `{"a":"<&>"}`}); got != `{"method":"POST","path":"/x","body":"{\"a\":\"<&>\"}"}` {
+		t.Fatalf("%s", got)
 	}
 }
 

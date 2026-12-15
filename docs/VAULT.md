@@ -106,11 +106,13 @@ request-access vault call cloudflare -r "add demo record" --body - POST /zones/Z
 EOF
 ```
 
-- **The policy** says where calls go (`base`, https; plain http only to
-  this machine) and which calls are allowed: `METHOD /path`, where `*` is
+- **The policy** says where calls go (`base`, https only: over plain http,
+  even to this machine, whoever gets the port first would receive the
+  secret) and which calls are allowed: `METHOD /path`, where `*` is
   one path segment and a final `**` any number of them. Paths are letters,
   digits and `. _ ~ -` between slashes, plus an optional query; `.` and `..`
-  segments are refused.
+  segments are refused. The rules cover method and path only: the query and
+  the body are yours to read before you approve.
 - **The policy is sealed with the secret**: it is part of the box's
   authenticated data (`secrets-vault secret v2`). Change or drop it in the
   file and the page can no longer open the secret, so nothing is called.
@@ -124,7 +126,8 @@ EOF
 - **The agent** checks the call against the policy before it asks you (a
   call outside it never reaches you), follows no redirects, gives up after
   30 seconds, and returns at most 1 MiB of response, with any copy of the
-  secret in it replaced by `[REDACTED]`. `vault call` prints the body and
+  secret in it replaced by `[REDACTED]` (only exact copies: an API that
+  echoes the token encoded would pass it on, so do not allow such calls). `vault call` prints the body and
   fails on an HTTP status of 400 or more.
 - **Not yet**: holds for calls (every call is approved), and auth other
   than `Authorization: Bearer`.
