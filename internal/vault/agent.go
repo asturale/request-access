@@ -48,6 +48,9 @@ type AgentRequest struct {
 	Hold int64 `json:"hold,omitempty"`
 	// Forget drops the caller's held secrets (all, or only Name).
 	Forget bool `json:"forget,omitempty"`
+	// Call asks the agent to make this call with a call-only secret (one
+	// with a policy, see call.go) instead of handing the secret over.
+	Call *Call `json:"call,omitempty"`
 }
 
 type AgentAnswer struct {
@@ -58,13 +61,16 @@ type AgentAnswer struct {
 	Held    string `json:"held,omitempty"`
 	HeldFor int64  `json:"held_for,omitempty"`
 	Dropped int    `json:"dropped,omitempty"` // for Forget
-	Error   string `json:"error,omitempty"`
+	// For a Call: the HTTP status and response body.
+	Status int    `json:"status,omitempty"`
+	Body   []byte `json:"body,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 const (
 	maxPendingPerUser = 3    // open requests per local user
 	maxConnections    = 32   // connections served at once
-	maxRequestBytes   = 4096 // one request line
+	maxRequestBytes   = 32 << 10 // one request line (a call carries up to 8 KiB of body)
 	maxReason         = 200  // characters
 	maxDetail         = 256  // characters
 )
@@ -171,6 +177,10 @@ func (a *Agent) handle(c *net.UnixConn) {
 	}
 	reason := clean(req.Reason, maxReason)
 	detail := clean(commandOf(cred.Pid), maxDetail)
+	if req.Call != nil || s.Policy != "" {
+		a.call(reply, u.Username, s, &req, reason, detail)
+		return
+	}
 	var key holdKey
 	var terms string
 	var idle, total int64
@@ -204,7 +214,7 @@ func (a *Agent) handle(c *net.UnixConn) {
 		}
 	}
 	a.Logf("vault: %s asks for %q (reason %q, hold %q)", u.Username, s.Name, reason, terms)
-	value, held, id, err := Request(s, u.Username, reason, detail, terms)
+	value, held, id, err := Request(s, u.Username, reason, detail, terms, "")
 	if err != nil {
 		a.Logf("vault: %s / %q: %v", u.Username, s.Name, err)
 		reply(AgentAnswer{Error: err.Error()})
@@ -222,6 +232,51 @@ func (a *Agent) handle(c *net.UnixConn) {
 	a.Logf("vault: %s / %q: released (held: %v)", u.Username, s.Name, held)
 	reply(ans)
 	clear(value)
+}
+
+// call makes a call with a call-only secret: the caller gets the response,
+// never the secret. The approver sees the call and releases the secret for
+// that call only.
+func (a *Agent) call(reply func(AgentAnswer), username string, s *Secret, req *AgentRequest, reason, detail string) {
+	fail := func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		a.Logf("vault: %s / %q: %s", username, s.Name, msg)
+		reply(AgentAnswer{Error: msg})
+	}
+	switch {
+	case s.Policy == "":
+		fail("secret %q is not for calls; use vault run or vault get", s.Name)
+		return
+	case req.Call == nil:
+		fail("secret %q is only for calls: use vault call", s.Name)
+		return
+	case req.Hold > 0:
+		fail("calls cannot be held")
+		return
+	}
+	p, err := policyOf(s.Policy)
+	if err == nil {
+		err = p.Check(req.Call)
+	}
+	if err != nil {
+		fail("%v", err) // refused here, the approver is not asked
+		return
+	}
+	call, _ := json.Marshal(req.Call)
+	a.Logf("vault: %s asks to call %s %s with %q (reason %q)", username, req.Call.Method, req.Call.Path, s.Name, reason)
+	value, _, _, err := Request(s, username, reason, detail, "", string(call))
+	if err != nil {
+		fail("%v", err)
+		return
+	}
+	status, body, err := p.Do(req.Call, value)
+	clear(value)
+	if err != nil {
+		fail("call failed: %v", err)
+		return
+	}
+	a.Logf("vault: %s / %q: called %s %s: HTTP %d", username, s.Name, req.Call.Method, req.Call.Path, status)
+	reply(AgentAnswer{Status: status, Body: body})
 }
 
 func (a *Agent) reserve(uid uint32) bool {
@@ -249,7 +304,10 @@ func (a *Agent) release(uid uint32) {
 // With hold terms (see HoldTerms), the approver may agree to let the agent
 // hold the secret; held then says whether they did. id is the Worker's
 // request id, under which reuse of a hold is reported.
-func Request(s *Secret, username, reason, detail, hold string) (value []byte, held bool, id string, err error) {
+//
+// With a call (JSON of a Call, for a secret with a policy), the approver
+// sees the call and releases the secret for that call only; no hold.
+func Request(s *Secret, username, reason, detail, hold, call string) (value []byte, held bool, id string, err error) {
 	cfg, key, _, err := host.LoadConfig()
 	if err != nil {
 		return nil, false, "", err
@@ -263,7 +321,10 @@ func Request(s *Secret, username, reason, detail, hold string) (value []byte, he
 	}
 	replyKey := EncodePublicKey(reply.PublicKey())
 	nonce := proto.Nonce()
-	sig := ed25519.Sign(key, RequestMessage(cfg.Name, username, s.Name, reason, detail, replyKey, nonce, s.Box, hold))
+	if call != "" {
+		hold = ""
+	}
+	sig := ed25519.Sign(key, RequestMessage(cfg.Name, username, s.Name, reason, detail, replyKey, nonce, s.Box, hold, s.Policy, call))
 	client := cfg.Client(key)
 	var created struct {
 		ID      string `json:"id"`
@@ -277,6 +338,9 @@ func Request(s *Secret, username, reason, detail, hold string) (value []byte, he
 	if hold != "" {
 		body["hold"] = hold
 	}
+	if call != "" {
+		body["policy"], body["call"] = s.Policy, call
+	}
 	if err = client.Do("POST", "/v1/vault/request", body, &created); err != nil {
 		return nil, false, "", err
 	}
@@ -289,12 +353,16 @@ func Request(s *Secret, username, reason, detail, hold string) (value []byte, he
 	}
 	// Sealed for a hold only if the approver agreed to the signed terms.
 	var opened []byte
-	if hold != "" {
+	if call != "" {
+		if opened, err = Open(reply, st.Sealed, CallReleaseAAD(nonce, s.Name, call)); err != nil {
+			return nil, false, "", err
+		}
+	} else if hold != "" {
 		if opened, err = Open(reply, st.Sealed, HeldReleaseAAD(nonce, s.Name, hold)); err == nil {
 			held = true
 		}
 	}
-	if !held {
+	if !held && call == "" {
 		if opened, err = Open(reply, st.Sealed, ReleaseAAD(nonce, s.Name)); err != nil {
 			return nil, false, "", err
 		}
@@ -342,6 +410,12 @@ func Ask(name, reason string, hold time.Duration) (value []byte, ans AgentAnswer
 	return value, ans, err
 }
 
+// CallWith asks the local agent to make a call with a call-only secret.
+func CallWith(name, reason string, c *Call) (int, []byte, error) {
+	ans, err := ask(AgentRequest{Name: name, Reason: reason, Call: c})
+	return ans.Status, ans.Body, err
+}
+
 // Forget asks the agent to drop the caller's held secrets (name "" for all).
 func Forget(name string) (int, error) {
 	ans, err := ask(AgentRequest{Name: name, Forget: true})
@@ -358,7 +432,7 @@ func ask(req AgentRequest) (AgentAnswer, error) {
 	if err := json.NewEncoder(c).Encode(req); err != nil {
 		return ans, err
 	}
-	if err := json.NewDecoder(io.LimitReader(c, 64<<10)).Decode(&ans); err != nil {
+	if err := json.NewDecoder(io.LimitReader(c, 2*maxCallResponse)).Decode(&ans); err != nil {
 		return ans, fmt.Errorf("no answer from the vault agent: %w", err)
 	}
 	if ans.Error != "" {

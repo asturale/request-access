@@ -52,7 +52,7 @@ Server (as root):
   passkey   require on|off               on: only a passkey approves (Telegram taps no longer do)
   vault     init                         create the secrets vault (pick its password on the page)
   vault     pin --fingerprint FP         pin the existing vault key (compare FP with another server)
-  vault     add NAME --users U[,@GROUP] [--env VAR]   store a secret (read from stdin)
+  vault     add NAME --users U[,@GROUP] [--env VAR | --policy FILE]   store a secret (read from stdin)
   vault     list | remove NAME           show or delete stored secrets
   vault     agent                        serve secret requests (run by request-access-vault.service)
   vault     install                      install and start that service
@@ -62,6 +62,7 @@ Any user:
   vault     run NAME [-r REASON] [--env VAR] [--hold D] -- COMMAND...   run COMMAND with the secret in $VAR
   vault     get NAME [-r REASON] [--hold D]   print the secret (after approval)
                                          --hold 30m: ask to keep it for this session (see docs/VAULT.md)
+  vault     call NAME [-r REASON] [--body FILE|-] METHOD /PATH   let the agent make the call; prints the response
   vault     forget [NAME]                drop your held secrets
 
   version

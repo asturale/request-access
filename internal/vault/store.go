@@ -27,7 +27,10 @@ type Secret struct {
 	Name  string   `json:"name"`
 	Users []string `json:"users"`         // user names, or "@group"
 	Env   string   `json:"env,omitempty"` // variable name for "vault run"
-	Box   *Box     `json:"box"`
+	// Policy, if set, makes this a call-only secret (see call.go): the
+	// canonical JSON, sealed with the secret through SecretAAD.
+	Policy string `json:"policy,omitempty"`
+	Box    *Box   `json:"box"`
 	// Commit is SHA-256(salt || secret), where the 32-byte salt is sealed
 	// inside the box with the secret. A released secret is accepted only if
 	// it matches, so nobody without the vault password can slip in another
@@ -98,8 +101,9 @@ func Pin(key string) error {
 	return host.SaveConfig(cfg)
 }
 
-// Add seals value to the pinned vault key and stores it.
-func Add(name string, users []string, env string, value []byte) (*Secret, error) {
+// Add seals value to the pinned vault key and stores it. policy is "" or
+// the output of ParsePolicy.
+func Add(name string, users []string, env, policy string, value []byte) (*Secret, error) {
 	if !NameRE.MatchString(name) {
 		return nil, fmt.Errorf("bad name %q (letters, digits, . _ -)", name)
 	}
@@ -125,13 +129,13 @@ func Add(name string, users []string, env string, value []byte) (*Secret, error)
 		return nil, err
 	}
 	plain = append(plain, value...)
-	box, err := Seal(pub, plain, SecretAAD(cfg.Name, name))
+	box, err := Seal(pub, plain, SecretAAD(cfg.Name, name, policy))
 	h := sha256.Sum256(plain)
 	clear(plain)
 	if err != nil {
 		return nil, err
 	}
-	s := &Secret{Name: name, Users: users, Env: env, Box: box, Commit: b64.EncodeToString(h[:]), Added: time.Now().Unix()}
+	s := &Secret{Name: name, Users: users, Env: env, Policy: policy, Box: box, Commit: b64.EncodeToString(h[:]), Added: time.Now().Unix()}
 	if err := os.MkdirAll(dir(), 0o700); err != nil {
 		return nil, err
 	}
@@ -157,6 +161,11 @@ func Load(name string) (*Secret, error) {
 	}
 	if s.Name != name || s.Box == nil || s.Commit == "" {
 		return nil, fmt.Errorf("%s: incomplete", path(name))
+	}
+	if s.Policy != "" {
+		if _, err := policyOf(s.Policy); err != nil {
+			return nil, fmt.Errorf("%s: %w", path(name), err)
+		}
 	}
 	return &s, nil
 }

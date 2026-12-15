@@ -13,7 +13,7 @@
 // All state lives in a single Durable Object (strongly consistent, unlike KV,
 // whose cross-location reads can lag by up to a minute).
 
-const VERSION = '0.4.1';
+const VERSION = '0.5.0';
 const MAX_SKEW = 60; // seconds between a signed request's timestamp and now
 const NONCE_TTL = 600; // seconds a request nonce is remembered (replay protection)
 const MAX_PENDING_ENROLLMENTS = 3;
@@ -596,6 +596,12 @@ export class State {
     if (!isB64u(r.reply_key, 87, 87)) throw new HttpError(400, 'bad reply key');
     if (!isB64u(r.sig, 86, 86)) throw new HttpError(400, 'bad signature');
     const hold = r.hold === undefined ? '' : holdOf(r.hold);
+    // A call (docs/VAULT.md, "Calls"): the policy sealed with the secret and
+    // the call the host will make. The page checks both; here only the shape.
+    const call = r.call === undefined ? null : callOf(r.call);
+    const policy = call ? r.policy : '';
+    if (call && (typeof policy !== 'string' || !policy || policy.length > 4000)) throw new HttpError(400, 'bad policy');
+    if (call && hold) throw new HttpError(400, 'a call cannot be held');
     const open = (await this.list('vreq:')).filter((v) => v.host === caller.name && v.status === 'pending');
     if (open.length >= MAX_PENDING_VAULT) throw new HttpError(429, 'too many open vault requests');
     const t = texts((await this.config()).lang);
@@ -603,6 +609,7 @@ export class State {
     const req = {
       id, host: caller.name, user, name, reason, detail, box,
       reply_key: r.reply_key, nonce: r.nonce, sig: r.sig, hold,
+      policy, call: call ? r.call : '',
       status: 'pending', created: now(), expires: now() + VAULT_TIMEOUT,
     };
     const lines = [
@@ -612,6 +619,10 @@ export class State {
     if (reason) lines.push(`${esc(t.reason)}: ${esc(reason)}`);
     if (detail) lines.push(`<code>${esc(detail)}</code>`);
     if (hold) lines.push(`⏳ ${esc(t.hold_ask)}: ${esc(holdText(hold, t))}`);
+    if (call) {
+      lines.push(`🌐 ${esc(t.vault_call)}: <b>${esc(call.method)}</b> <code>${esc(call.path)}</code>`);
+      if (call.body) lines.push(`<code>${esc(call.body.length > 300 ? call.body.slice(0, 299) + '…' : call.body)}</code>`);
+    }
     const sent = await this.telegram('sendMessage', {
       chat_id: this.env.TELEGRAM_CHAT_ID,
       text: lines.join('\n'),
@@ -712,7 +723,7 @@ export class State {
       lang,
       status,
       host: req.host, user: req.user, name: req.name, reason: req.reason, detail: req.detail, expires: req.expires,
-      hold: req.hold || '', box: req.box, reply_key: req.reply_key, nonce: req.nonce, sig: req.sig,
+      hold: req.hold || '', policy: req.policy || '', call: req.call || '', box: req.box, reply_key: req.reply_key, nonce: req.nonce, sig: req.sig,
       // The locked key only while the request is open.
       vault: status === 'pending' ? vaultOut : { fingerprint: vault.fp },
     });
@@ -1314,6 +1325,15 @@ function parseHold(h) {
   return idle <= max && max <= 43200 ? { idle, max } : null;
 }
 
+// A call as the host signs it (Call in internal/vault/call.go), as JSON.
+function callOf(s) {
+  const c = typeof s === 'string' && s.length <= 12000 ? parseJson(s) : null;
+  if (!c || typeof c.method !== 'string' || typeof c.path !== 'string' || (c.body !== undefined && typeof c.body !== 'string')) {
+    throw new HttpError(400, 'bad call');
+  }
+  return c;
+}
+
 function holdOf(h) {
   if (!parseHold(h)) throw new HttpError(400, 'bad hold');
   return h;
@@ -1357,7 +1377,7 @@ function texts(lang) {
     vault_trust_title: 'Trust a server for the vault', vault_trust_button: 'Trust server', vault_trusted: 'Server trusted',
     vault_title: 'Secret', reason: 'Reason', vault_release: 'Open to release', vault_released: 'Released',
     lang: 'en', hold_ask: 'Asks to hold it', hold: 'held', hold_idle: 'between uses', hold_revoke: 'Revoke hold', hold_revoked_by: 'Hold revoked by',
-    vault_reused: 'held secret used again',
+    vault_reused: 'held secret used again', vault_call: 'Call',
     window_used: 'approved window used again', uses_since: 'Uses since the last message', window_revoke: 'Revoke window', window_revoked_by: 'Window revoked by',
     status: { revoked: 'Hold revoked', approved: 'Approved', denied: 'Denied', expired: 'Already expired', pending: 'Noted, waiting for more approvals', unknown: 'Unknown request', passkey_required: 'This server needs your passkey: use the 🔑 button' },
   };
@@ -1378,7 +1398,7 @@ function texts(lang) {
     vault_trust_title: 'Server toevoegen aan de kluis', vault_trust_button: 'Server vertrouwen', vault_trusted: 'Server vertrouwd',
     vault_title: 'Geheim', reason: 'Reden', vault_release: 'Openen om vrij te geven', vault_released: 'Vrijgegeven',
     lang: 'nl', hold_ask: 'Vraagt om vast te houden', hold: 'vastgehouden', hold_idle: 'tussen gebruik', hold_revoke: 'Intrekken', hold_revoked_by: 'Ingetrokken door',
-    vault_reused: 'vastgehouden geheim opnieuw gebruikt',
+    vault_reused: 'vastgehouden geheim opnieuw gebruikt', vault_call: 'Aanroep',
     window_used: 'goedgekeurd venster opnieuw gebruikt', uses_since: 'Keer gebruikt sinds vorige melding', window_revoke: 'Venster intrekken', window_revoked_by: 'Venster ingetrokken door',
     status: { revoked: 'Ingetrokken', approved: 'Goedgekeurd', denied: 'Geweigerd', expired: 'Al verlopen', pending: 'Genoteerd, wacht op meer akkoorden', unknown: 'Onbekend verzoek', passkey_required: 'Deze server vraagt je passkey: gebruik de 🔑-knop' },
   };
@@ -1643,7 +1663,7 @@ const VAULT_PAGE = `<!DOCTYPE html>
   dl { margin: 0 0 1.25rem; padding: 1rem; background: var(--card); border: 1px solid var(--line); border-radius: 10px; display: grid; grid-template-columns: auto 1fr; gap: .35rem .9rem; }
   dl:empty { display: none; }
   dt { color: var(--muted); }
-  dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92rem; overflow-wrap: anywhere; }
+  dd { margin: 0; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92rem; overflow-wrap: anywhere; }
   form { display: none; }
   label { display: block; margin: 0 0 .3rem; color: var(--muted); font-size: .9rem; }
   input { display: block; width: 100%; padding: .75rem .85rem; margin: 0 0 .8rem; font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
@@ -1774,8 +1794,10 @@ async function trustHost(vault, password, host, hostKey) {
 async function requestMessage(info) {
   var h = b64u(await crypto.subtle.digest('SHA-256', enc.encode(info.box.epk + '.' + info.box.iv + '.' + info.box.ct)));
   var fields = ['secrets-vault request v1', info.host, info.user, info.name, info.reason || '', info.detail || '', info.reply_key, info.nonce, h];
-  // A request that asks for a hold is v2, with the hold terms last.
-  if (info.hold) { fields[0] = 'secrets-vault request v2'; fields.push(info.hold); }
+  // A call is v3, with the policy and the call last; a hold is v2, with the
+  // hold terms last.
+  if (info.call) { fields[0] = 'secrets-vault request v3'; fields.push(info.policy || '', info.call); }
+  else if (info.hold) { fields[0] = 'secrets-vault request v2'; fields.push(info.hold); }
   var out = new Uint8Array(0);
   for (var i = 0; i < fields.length; i++) {
     var f = enc.encode(fields[i]);
@@ -1792,8 +1814,35 @@ async function unlockKeys(vault, password) {
   pkcs8.fill(0);
   return { priv: priv, hosts: content.hosts, proof: b64u(await passwordProof(password, unb64u(vault.auth_salt))) };
 }
+// The call a request is for, checked against the secret's policy the way
+// the host checks it (Policy.Check in internal/vault/call.go).
+function checkCall(policy, call) {
+  var p = JSON.parse(policy), c = JSON.parse(call);
+  var bad = function (what) { var e = new Error(what); e.badCall = true; return e; };
+  if (!p || typeof p.base !== 'string' || !Array.isArray(p.allow)) throw bad('bad policy');
+  if (!c || ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].indexOf(c.method) < 0) throw bad('bad method');
+  if (typeof c.path !== 'string' || !/^(\\/[A-Za-z0-9._~-]+)+(\\?[A-Za-z0-9._~%=&+:,-]*)?$/.test(c.path)) throw bad('bad path');
+  var body = c.body === undefined ? '' : c.body;
+  if (typeof body !== 'string' || enc.encode(body).length > 8192) throw bad('bad body');
+  var segs = c.path.split('?')[0].split('/').slice(1);
+  if (segs.indexOf('.') >= 0 || segs.indexOf('..') >= 0) throw bad('bad path');
+  var ok = p.allow.some(function (r) {
+    var m = /^(GET|POST|PUT|PATCH|DELETE) ((\\/(\\*\\*|\\*|[A-Za-z0-9._~-]+))+)$/.exec(r);
+    if (!m || m[1] !== c.method) return false;
+    var pat = m[2].split('/').slice(1);
+    for (var i = 0; i < pat.length; i++) {
+      if (pat[i] === '**') return i === pat.length - 1;
+      if (i >= segs.length || (pat[i] !== '*' && pat[i] !== segs[i])) return false;
+    }
+    return pat.length === segs.length;
+  });
+  if (!ok) throw bad('the policy does not allow ' + c.method + ' ' + c.path.split('?')[0]);
+  return { method: c.method, url: p.base + c.path, body: body, allow: p.allow };
+}
 // hold: the approver agrees to let the host hold the secret on the signed
 // terms (info.hold). The seal then says so, and the Worker cannot change it.
+// A call (info.call) is checked against the policy sealed with the secret,
+// and the secret is sealed for that call only, never held.
 async function releaseWith(vault, keys, info, hold) {
   var hostKey = keys.hosts[info.host];
   if (!hostKey) { var e1 = new Error('this server is not trusted by the vault'); e1.untrusted = true; throw e1; }
@@ -1801,9 +1850,15 @@ async function releaseWith(vault, keys, info, hold) {
   if (!(await crypto.subtle.verify({ name: 'Ed25519' }, pk, unb64u(info.sig), await requestMessage(info)))) {
     var e2 = new Error('the request is not signed by this server'); e2.badSignature = true; throw e2;
   }
-  var secret = await openBox(keys.priv, unb64u(vault.key), info.box, enc.encode('secrets-vault secret v1' + NL + info.host + NL + info.name));
-  var held = !!(hold && info.hold);
-  var aad = held ? 'secrets-vault release v2' + NL + info.nonce + NL + info.name + NL + info.hold
+  // A secret with a policy opens only with that policy, and only for a call.
+  if (!!info.policy !== !!info.call) { var e3 = new Error('this secret is only for calls'); e3.badCall = true; throw e3; }
+  if (info.call) checkCall(info.policy, info.call);
+  var secret = await openBox(keys.priv, unb64u(vault.key), info.box, enc.encode(info.policy
+    ? 'secrets-vault secret v2' + NL + info.host + NL + info.name + NL + info.policy
+    : 'secrets-vault secret v1' + NL + info.host + NL + info.name));
+  var held = !!(hold && info.hold && !info.call);
+  var aad = info.call ? 'secrets-vault call v1' + NL + info.nonce + NL + info.name + NL + b64u(await crypto.subtle.digest('SHA-256', enc.encode(info.call)))
+    : held ? 'secrets-vault release v2' + NL + info.nonce + NL + info.name + NL + info.hold
     : 'secrets-vault release v1' + NL + info.nonce + NL + info.name;
   var sealed = await seal(unb64u(info.reply_key), secret, enc.encode(aad));
   secret.fill(0);
@@ -1838,7 +1893,11 @@ async function releaseSecret(vault, password, info, hold) {
       release_passkey: 'Release with passkey', forget: 'Forget this device',
       forgotten: 'Forgotten on this device. Enter the vault password.',
       stale: 'The vault changed since this device remembered it. Enter the vault password.',
-      nopasskey: 'Passkey check failed or cancelled.'
+      nopasskey: 'Passkey check failed or cancelled.',
+      call: 'Approve a call', call_btn: 'Approve call', call_label: 'Call', body: 'Body', rules: 'Allowed',
+      hint_call: 'The server makes this one call with the secret; nobody gets the secret itself. Only approve what you started yourself just now.',
+      approved_call: 'Approved. The server makes the call. You can close this page.',
+      badcall: 'This call is not allowed by the secret\\'s rules: '
     },
     nl: {
       setup: 'Kluis voor geheimen aanmaken', trust: 'Server toevoegen aan de kluis', release: 'Geheim vrijgeven',
@@ -1861,7 +1920,11 @@ async function releaseSecret(vault, password, info, hold) {
       release_passkey: 'Vrijgeven met passkey', forget: 'Vergeet dit apparaat',
       forgotten: 'Vergeten op dit apparaat. Vul het kluiswachtwoord in.',
       stale: 'De kluis is veranderd sinds dit apparaat hem onthield. Vul het kluiswachtwoord in.',
-      nopasskey: 'Passkey-controle mislukt of afgebroken.'
+      nopasskey: 'Passkey-controle mislukt of afgebroken.',
+      call: 'Aanroep goedkeuren', call_btn: 'Aanroep goedkeuren', call_label: 'Aanroep', body: 'Inhoud', rules: 'Toegestaan',
+      hint_call: 'De server doet deze ene aanroep met het geheim; niemand krijgt het geheim zelf. Keur alleen goed wat je zelf net hebt gestart.',
+      approved_call: 'Goedgekeurd. De server doet de aanroep. Je kunt deze pagina sluiten.',
+      badcall: 'Deze aanroep valt buiten de regels van het geheim: '
     }
   };
   var t = T.en;
@@ -1874,7 +1937,7 @@ async function releaseSecret(vault, password, info, hold) {
     $('facts').append(dt, dd);
   }
   function closed(status) {
-    var ok = status === 'approved' || status === 'approved_held';
+    var ok = status === 'approved' || status === 'approved_held' || status === 'approved_call';
     $('form').style.display = 'none'; msg(t[status] || t.done, ok ? 'ok' : 'bad');
     // Browsers may refuse to close a tab they did not open by script; the message then stays.
     if (ok) setTimeout(function () { window.close(); }, 1500);
@@ -1941,7 +2004,7 @@ async function releaseSecret(vault, password, info, hold) {
     $('forget').style.display = 'none';
     $('rememberbox').style.display = 'block';
     $('go').disabled = false;
-    $('go').textContent = t.release_btn;
+    $('go').textContent = info.call ? t.call_btn : t.release_btn;
     msg(why, 'bad');
     $('pw').focus();
   }
@@ -1975,17 +2038,17 @@ async function releaseSecret(vault, password, info, hold) {
           if (/wrong vault password/.test(e.message)) return await usePassword(info, t.stale);
           throw e;
         }
-        closed(stS === 'approved' && relS.held ? 'approved_held' : stS);
+        closed(stS === 'approved' && relS.held ? 'approved_held' : stS === 'approved' && info.call ? 'approved_call' : stS);
       } else {
         var keys = await unlockKeys(info.vault, pw);
         var rel = await releaseWith(info.vault, keys, info, $('hold').checked);
         var st = (await post(rel)).status;
         if (st === 'approved' && $('remember').checked) await remember(info.vault, keys).catch(function () {});
-        closed(st === 'approved' && rel.held ? 'approved_held' : st);
+        closed(st === 'approved' && rel.held ? 'approved_held' : st === 'approved' && info.call ? 'approved_call' : st);
       }
     } catch (e) {
       $('go').disabled = false;
-      msg(e && e.wrongPassword ? t.wrong : e && e.untrusted ? t.untrusted : e && e.badSignature ? t.badsig :
+      msg(e && e.wrongPassword ? t.wrong : e && e.untrusted ? t.untrusted : e && e.badSignature ? t.badsig : e && e.badCall ? t.badcall + e.message :
         e && e.shown ? e.message : t.failed + ((e && e.message) || e), 'bad');
     }
   }
@@ -1999,8 +2062,20 @@ async function releaseSecret(vault, password, info, hold) {
     $('hint').textContent = t['hint_' + KIND];
     $('pwlabel').textContent = t.pw; $('pw2label').textContent = t.pw2;
     fact(t.server, info.host);
+    var call = null;
+    if (KIND === 'release' && info.call) {
+      $('title').textContent = t.call;
+      $('hint').textContent = t.hint_call;
+      try { call = checkCall(info.policy, info.call); } catch (e) { call = { error: e.message }; }
+      if (call.error) { fact(t.call_label, info.call); }
+      else {
+        fact(t.call_label, call.method + ' ' + call.url);
+        if (call.body) { var pretty = call.body; try { pretty = JSON.stringify(JSON.parse(call.body), null, 2); } catch (e) {} fact(t.body, pretty); }
+      }
+    }
     if (KIND === 'release') {
       fact(t.secret, info.name); fact(t.user, info.user); fact(t.reason, info.reason); fact(t.command, info.detail);
+      if (call && call.allow) fact(t.rules, call.allow.join(NL));
       fact(t.vault, info.vault.fingerprint);
       var terms = holdTerms(info.hold);
       if (terms) {
@@ -2022,9 +2097,10 @@ async function releaseSecret(vault, password, info, hold) {
       // Remove, not just hide, the repeat field: a "new-password" field in
       // the form makes Android autofill offer to save the password again.
       $('pw2box').remove();
-      $('go').textContent = KIND === 'trust' ? t.trust_btn : t.release_btn;
+      $('go').textContent = KIND === 'trust' ? t.trust_btn : call ? t.call_btn : t.release_btn;
     }
-    if (info.status !== 'pending') return closed(info.status);
+    if (info.status !== 'pending') return closed(info.status === 'approved' && call ? 'approved_call' : info.status);
+    if (call && call.error) { msg(t.badcall + call.error, 'bad'); return; }
     $('form').style.display = 'block';
     $('form').addEventListener('submit', function (ev) { ev.preventDefault(); submit(info); });
     if (KIND === 'release' && window.indexedDB && window.PublicKeyCredential) {

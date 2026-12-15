@@ -49,7 +49,7 @@ async function pageCrypto(url) {
   const html = await (await fetch(url)).text();
   const m = html.match(/\/\/ CRYPTO-BEGIN\n([\s\S]*?)\/\/ CRYPTO-END/);
   assert.ok(m, 'page has a crypto block');
-  return new Function(m[1] + '\nreturn { createVault, trustHost, releaseSecret, fingerprintOf, seal, unb64u };')();
+  return new Function(m[1] + '\nreturn { createVault, trustHost, releaseSecret, fingerprintOf, seal, unb64u, checkCall };')();
 }
 
 const pageData = async (kind, id) => (await fetch(`${workerURL}/v1/vault/page/${kind}/${id}`)).json();
@@ -478,4 +478,112 @@ test('hold: a request with forged hold terms is refused by the page', async () =
 test('hold: the Worker refuses bad terms and reports for unknown holds', async () => {
   const r = await fetch(`${workerURL}/v1/vault/held/${'0'.repeat(32)}`, { method: 'POST', body: '{}' });
   assert.notEqual(r.status, 200, 'hosts only');
+});
+
+// ---------------------------------------------------------------- calls
+
+test('call: the agent makes the call; the caller gets the response, never the secret', async () => {
+  const hits = [];
+  const api = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      hits.push({ method: req.method, url: req.url, auth: req.headers.authorization, type: req.headers['content-type'], body });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url.includes('missing')) res.statusCode = 404;
+      res.end(JSON.stringify({ success: res.statusCode === 200, echo: req.headers.authorization }));
+    });
+  });
+  await new Promise((r) => api.listen(0, '127.0.0.1', r));
+  after(() => api.close());
+  const policy = path.join(tmp, 'cf-policy.json');
+  fs.writeFileSync(policy, JSON.stringify({ base: `http://127.0.0.1:${api.address().port}/client/v4`, allow: ['GET /zones/**', 'POST /zones/z1/dns_records'] }));
+  let r = await run(web1, ['vault', 'add', 'cf', '--users', ME, '--policy', policy], 'cf-token-xyz\n');
+  assert.equal(r.code, 0, r.stderr);
+  assert.match((await run(web1, ['vault', 'list'])).stdout, /cf\s+calls only/);
+
+  vaultAction = { password: PASSWORD };
+  const s0 = seq;
+  r = await run(web1, ['vault', 'call', 'cf', '-r', 'add a record', '--body', '-', 'POST', '/zones/z1/dns_records'], '{"type":"A","name":"demo","content":"192.0.2.1"}');
+  await settled(s0);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(last.status, 'approved');
+  assert.ok(!r.stdout.includes('cf-token-xyz') && r.stdout.includes('[REDACTED]'), 'the secret is blanked out of the response');
+  assert.equal(hits.length, 1);
+  assert.deepEqual(hits[0], { method: 'POST', url: '/client/v4/zones/z1/dns_records', auth: 'Bearer cf-token-xyz', type: 'application/json', body: '{"type":"A","name":"demo","content":"192.0.2.1"}' });
+  for (const re of [/POST/, /\/zones\/z1\/dns_records/, /192\.0\.2\.1/, /add a record/]) assert.match(messages.at(-1), re);
+  const info = last.info;
+  assert.ok(info.call && info.policy, 'the page gets the call and the policy');
+  assert.equal(c(await pageCrypto(`${workerURL}/vault/release/${last.id}`)).method, 'POST');
+  function c(pc) { return pc.checkCall(info.policy, info.call); }
+
+  // The query goes along; an HTTP error fails the command, with the body.
+  vaultAction = { password: PASSWORD };
+  hits.length = 0;
+  r = await run(web1, ['vault', 'call', 'cf', 'GET', '/zones?name=demo']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(hits[0].url, '/client/v4/zones?name=demo');
+  r = await run(web1, ['vault', 'call', 'cf', 'GET', '/zones/missing']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /HTTP 404/);
+  assert.match(r.stdout, /"success":false/);
+  hits.length = 1;
+
+  // A call outside the policy: refused by the agent, the approver is not asked.
+  const asked = vaultMessages();
+  r = await run(web1, ['vault', 'call', 'cf', 'POST', '/zones/z2/dns_records']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /does not allow POST \/zones\/z2\/dns_records/);
+  r = await run(web1, ['vault', 'call', 'cf', 'GET', '/zones/../accounts']);
+  assert.notEqual(r.code, 0);
+  // A call-only secret is never handed out, and a plain one is not for calls.
+  r = await run(web1, ['vault', 'get', 'cf']);
+  assert.match(r.stderr, /only for calls/);
+  r = await run(web1, ['vault', 'call', 'db', 'GET', '/x']);
+  assert.match(r.stderr, /not for calls/);
+  assert.equal(vaultMessages(), asked);
+  assert.equal(hits.length, 1);
+
+  // The page: a call or policy the host did not sign is refused; so is a
+  // release without the call.
+  const pc = await pageCrypto(`${workerURL}/vault/release/${last.id}`);
+  const forged = JSON.stringify({ method: 'POST', path: '/zones/z1/dns_records', body: '{"content":"203.0.113.9"}' });
+  await assert.rejects(pc.releaseSecret(info.vault, PASSWORD, { ...info, call: forged }, false), (e) => e.badSignature);
+  await assert.rejects(pc.releaseSecret(info.vault, PASSWORD, { ...info, policy: info.policy.replace('z1', 'z2') }, false), (e) => e.badSignature);
+  await assert.rejects(pc.releaseSecret(info.vault, PASSWORD, { ...info, call: '' }, false));
+
+  // Widening the policy in the file (as root could): the agent accepts the
+  // call, but the secret no longer opens on the page, so nothing is called.
+  const file = vaultFile(web1, 'cf');
+  const orig = fs.readFileSync(file, 'utf8');
+  const s = JSON.parse(orig);
+  s.policy = s.policy.replace('"POST /zones/z1/dns_records"', '"POST /zones/**"');
+  fs.writeFileSync(file, JSON.stringify(s));
+  vaultAction = { password: PASSWORD };
+  const s1 = seq;
+  hits.length = 0;
+  r = await run(web1, ['vault', 'call', 'cf', 'POST', '/zones/z2/dns_records']);
+  await settled(s1);
+  assert.notEqual(r.code, 0);
+  assert.ok(last.error, 'the page could not open the secret');
+  assert.equal(hits.length, 0, 'nothing was called');
+  fs.writeFileSync(file, orig);
+});
+
+test('call: the page checks paths and rules like the host does', async () => {
+  const pc = await pageCrypto(`${workerURL}/vault/release/${releasedId}`);
+  const policy = JSON.stringify({ base: 'https://api.example.com/v4', allow: ['GET /zones/**', 'POST /zones/z1/dns_records', 'DELETE /zones/z1/dns_records/*'] });
+  const cases = [
+    ['GET', '/zones', true], ['GET', '/zones/z1/dns_records?name=a.example.com&type=A', true],
+    ['POST', '/zones/z1/dns_records', true], ['POST', '/zones/z2/dns_records', false], ['POST', '/zones/z1/dns_records/x', false],
+    ['DELETE', '/zones/z1/dns_records/r1', true], ['DELETE', '/zones/z1/dns_records', false], ['DELETE', '/zones/z1/dns_records/r1/x', false],
+    ['PUT', '/zones/z1/dns_records', false], ['GET', '/accounts', false], ['GET', '/zones/../accounts', false],
+    ['GET', '/zones/%2e%2e/accounts', false], ['GET', '/zones//x', false], ['GET', 'zones', false], ['GET', '/zones/x#y', false],
+    ['GET', '/zones?a=b c', false], ['get', '/zones', false], ['CONNECT', '/zones', false],
+  ];
+  for (const [method, p, ok] of cases) {
+    let got = true;
+    try { pc.checkCall(policy, JSON.stringify({ method, path: p })); } catch (e) { got = false; assert.ok(e.badCall); }
+    assert.equal(got, ok, `${method} ${p}`);
+  }
 });
