@@ -15,7 +15,8 @@ through. To run without Telegram, pair at least one device first.
    **Pair this device**. The browser creates a passkey for the app.
 2. The app shows a six-digit code. The same code arrives on Telegram (or in
    the app on a device that is already paired) with **Pair device**.
-   Confirm only if the codes match.
+   Confirm only if the codes match and it is your own device: the device
+   will act as whoever confirms it.
 3. Sign in with that passkey. A sign-in lasts 30 days after its last use,
    90 days at most.
 4. Tap **Turn on notifications**.
@@ -30,7 +31,7 @@ approvers of its route, like on Telegram.
 | Action | Needs |
 | --- | --- |
 | See what is open, deny, revoke a window or hold | signed in |
-| Allow, add a server, confirm a configuration change, pair a device | the app's passkey, every time |
+| Allow, add a server, confirm a configuration change, pair a device | the app's passkey, every time, signed for that one request and choice |
 | Approve for a host that pins passkeys, create a passkey, open or release from the vault | the existing pages (the app links to them); the host or the vault password still decides |
 
 The app's passkey is checked by the Worker, so it is as strong as the Telegram
@@ -46,8 +47,11 @@ only relays ciphertext. A notification carries only the first line of the
 request, such as "SSH login on web1"; the details are in the app.
 
 Only the browsers' own push services are accepted as subscription addresses.
-Signing out, or a sign-in expiring, removes that device's subscription. On
-Android, Chromium-based browsers deliver push through Google Play services.
+Each sign-in keeps one subscription. Signing out, or a sign-in expiring,
+removes it. On Android, Chromium-based browsers deliver push through Google
+Play services. A push counts as delivered once the push service accepts it,
+even if the device is off; without Telegram, such a request waits until it
+expires instead of failing at once.
 
 ## API
 
@@ -74,4 +78,8 @@ three at a time, like enrollments.
 
 - No list of paired devices and no way to unpair one yet; a device's sign-in
   ends after 30 idle days, and its passkey stays usable for signing in again.
+  Until then, removing an approver from `APPROVER_IDS` (and the routes) is the
+  way to cut off their devices.
+- Anyone who finds the Worker can ask to pair (three open requests at most,
+  like enrollments); nothing happens unless an approver confirms the code.
 - The passkey signature counter is not checked (synced passkeys keep it at 0).

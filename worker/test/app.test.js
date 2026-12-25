@@ -115,8 +115,8 @@ function assertion(challenge, { key = passkey.privateKey, id = credId, flags = 0
   return { id, client_data_json: cd, authenticator_data: b64u(ad), signature: b64u(sig) };
 }
 
-async function challenge(purpose, cookie = '') {
-  const r = await api('/app/api/challenge', { purpose }, cookie);
+async function challenge(purpose, cookie = '', decision = {}) {
+  const r = await api('/app/api/challenge', { purpose, ...decision }, cookie);
   assert.equal(r.status, 200, JSON.stringify(r.data));
   return r.data.challenge;
 }
@@ -221,6 +221,8 @@ test('pairing a device needs a confirmed code', async () => {
   assert.equal(await click(`q:${r.data.id}:a`, 999), 'You are not an approver.');
   await click(`q:${r.data.id}:a`);
   assert.equal((await api('/app/api/pair/status', { id: r.data.id })).data.status, 'approved');
+  // A paired passkey is never replaced by pairing it again.
+  assert.equal((await api('/app/api/pair', { label: 'Again', registration: await registration() })).status, 409);
   cookie = await signIn();
 });
 
@@ -240,7 +242,7 @@ test('signing in checks the passkey signature, site, user verification and chall
   const c = await challenge('login');
   assert.equal((await api('/app/api/login', { assertion: assertion(c) })).status, 200);
   assert.equal((await api('/app/api/login', { assertion: assertion(c) })).status, 409);
-  const forDecide = await challenge('decide', cookie);
+  const forDecide = await challenge('decide', cookie, { kind: 'r', id: '0'.repeat(32), choice: 'a' });
   assert.equal((await api('/app/api/login', { assertion: assertion(forDecide) })).status, 400);
   // A tampered challenge.
   const forged = b64u(Buffer.from(unb64u(await challenge('login')).toString().replace(/^login\./, 'login.x')));
@@ -253,6 +255,7 @@ test('push: subscribe, an encrypted notification per request, deciding in the ap
   const state0 = await api('/app/api/state', undefined, cookie);
   assert.equal(state0.status, 200);
   assert.equal(state0.data.label, 'Phone');
+  assert.equal((await api('/app/api/push', { endpoint: ENDPOINT + '-old', keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } }, cookie)).status, 200);
   assert.equal((await api('/app/api/push', { endpoint: ENDPOINT, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } }, cookie)).status, 200);
 
   pushes.length = 0;
@@ -276,7 +279,14 @@ test('push: subscribe, an encrypted notification per request, deciding in the ap
   assert.equal((await api('/app/api/decide', { kind: 'r', id: req.id, choice: 'a' }, cookie)).status, 400);
   const login = await challenge('login');
   assert.equal((await api('/app/api/decide', { kind: 'r', id: req.id, choice: 'a', assertion: assertion(login) }, cookie)).status, 400);
-  const d = await api('/app/api/decide', { kind: 'r', id: req.id, choice: 'a', assertion: assertion(await challenge('decide', cookie)) }, cookie);
+  // A signature for another request, or another choice, does not count.
+  const other = await accessRequest('carol');
+  for (const dec of [{ kind: 'r', id: other.id, choice: 'a' }, { kind: 'r', id: req.id, choice: 'o' }]) {
+    const sig = assertion(await challenge('decide', cookie, dec));
+    assert.equal((await api('/app/api/decide', { kind: 'r', id: req.id, choice: 'a', assertion: sig }, cookie)).status, 400);
+  }
+  const dec = { kind: 'r', id: req.id, choice: 'a' };
+  const d = await api('/app/api/decide', { ...dec, assertion: assertion(await challenge('decide', cookie, dec)) }, cookie);
   assert.deepEqual(d.data, { status: 'approved' });
   const st = await (await signed('GET', `/v1/access/${req.id}`)).json();
   assert.equal(st.status, 'approved');
@@ -323,4 +333,17 @@ test('signing out ends the session and its notifications', async () => {
   pushes.length = 0;
   await accessRequest();
   assert.equal(pushes.length, 0);
+});
+
+test('at most three pairings wait at once, also when posted together', async () => {
+  const one = async () => {
+    const k = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    return api('/app/api/pair', { label: 'x', registration: {
+      id: b64u(crypto.randomBytes(16)), alg: -7, public_key: b64u(k.publicKey.export({ type: 'spki', format: 'der' })),
+      client_data_json: clientData('webauthn.create', await challenge('pair')),
+    } });
+  };
+  const codes = (await Promise.all([one(), one(), one(), one(), one(), one()])).map((r) => r.status);
+  assert.equal(codes.filter((c) => c === 200).length, 3, JSON.stringify(codes));
+  assert.equal(codes.filter((c) => c === 429).length, 3, JSON.stringify(codes));
 });

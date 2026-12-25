@@ -1087,7 +1087,8 @@ export class State {
     switch (p) {
       case '/app/api/challenge': {
         // Signing in and pairing need no session; approving is tied to one.
-        if (r.purpose === 'decide') return json({ challenge: await this.appChallenge('decide', (await this.appSession(request)).id) });
+        // A decision's passkey signature only counts for that request and choice.
+        if (r.purpose === 'decide') return json({ challenge: await this.appChallenge('decide', `${(await this.appSession(request)).id}/${decisionOf(r)}`) });
         if (r.purpose === 'login' || r.purpose === 'pair') return json({ challenge: await this.appChallenge(r.purpose, '') });
         throw new HttpError(400, 'bad purpose');
       }
@@ -1172,9 +1173,10 @@ export class State {
     if (cd.type !== 'webauthn.create' || cd.origin !== url.origin) throw new HttpError(400, 'bad client data');
     const rnd = await this.appCheckChallenge(cd.challenge, 'pair', '');
     if (!(await importPasskey(reg.alg, reg.public_key))) throw new HttpError(400, 'bad public key');
-    await this.useNonce('app', rnd);
     const pending = (await this.list('pair:')).filter((x) => x.status === 'pending' && now() < x.expires);
     if (pending.length >= MAX_PENDING_PAIRINGS) throw new HttpError(429, 'too many pending pairings');
+    if (await this.storage.get('dev:' + reg.id)) throw new HttpError(409, 'this passkey is already paired');
+    await this.useNonce('app', rnd);
     const t = texts((await this.config()).lang);
     const id = randomHex(16);
     const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0').replace(/^(...)/, '$1 ');
@@ -1189,12 +1191,22 @@ export class State {
       { text: `✅ ${t.pair_button}`, callback_data: `q:${id}:a` },
       { text: `❌ ${t.deny}`, callback_data: `q:${id}:d` },
     ]];
-    const sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, text, keyboard);
+    // Stored before announcing: pairings posted meanwhile see this one in the limit.
     const pair = {
       id, label, code, cred: { id: reg.id, alg: reg.alg, public_key: reg.public_key },
-      status: 'pending', created: now(), expires: now() + 600, message_id: sent && sent.message_id, text, keyboard,
+      status: 'pending', created: now(), expires: now() + 600, text, keyboard,
     };
     await this.storage.put('pair:' + id, pair);
+    let sent;
+    try {
+      sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, text, keyboard);
+    } catch (e) {
+      await this.storage.delete('pair:' + id);
+      throw e;
+    }
+    // Re-read: it may have been decided (in the app) meanwhile.
+    const cur = await this.storage.get('pair:' + id);
+    if (cur && sent) await this.storage.put('pair:' + id, { ...cur, message_id: sent.message_id });
     await this.scheduleAlarm(pair.expires);
     return json({ id, code, expires: pair.expires });
   }
@@ -1205,6 +1217,7 @@ export class State {
     if (now() >= pair.expires) return 'expired';
     const t = texts((await this.config()).lang);
     if (choice === 'a') {
+      if (await this.storage.get('dev:' + pair.cred.id)) return 'unknown'; // paired meanwhile; never replace a key
       await this.storage.put('dev:' + pair.cred.id, { ...pair.cred, label: pair.label, approver: String(from.id), added: now() });
       pair.status = 'approved';
       await this.editMsg(pair, `✅ ${t.added_by} ${who(from)}`);
@@ -1222,7 +1235,7 @@ export class State {
     const id = b64u(await sha256(token));
     await this.storage.put('sess:' + id, { id, approver: dev.approver, dev: dev.id, label: dev.label, created: now(), seen: now() });
     return json({ ok: true }, 200, {
-      'Set-Cookie': `${APP_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${APP_SESSION_IDLE}`,
+      'Set-Cookie': `${APP_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${APP_SESSION_MAX}`,
     });
   }
 
@@ -1282,11 +1295,11 @@ export class State {
   }
 
   async appDecide(sess, r, url) {
-    if (!/^[rexpvshgq]$/.test(r.kind) || !isHex32(r.id) || !/^[aodb]$/.test(r.choice)) throw new HttpError(400, 'bad decision');
+    const target = decisionOf(r);
     // Denying and revoking take the session; anything that grants takes the passkey.
     let from = { id: sess.approver, first_name: `${sess.label} (app)` };
     if (r.choice !== 'd') {
-      const dev = await this.appAssertion(r.assertion, url, 'decide', sess.id);
+      const dev = await this.appAssertion(r.assertion, url, 'decide', `${sess.id}/${target}`);
       from = { id: dev.approver, first_name: `${dev.label} (app)` };
     }
     const status = await this.decide(r.kind, r.id, r.choice, from);
@@ -1298,6 +1311,8 @@ export class State {
     const endpoint = pushEndpoint(r.endpoint);
     const keys = r.keys || {};
     if (!endpoint || !isB64u(keys.p256dh, 87, 87) || !isB64u(keys.auth, 22, 22)) throw new HttpError(400, 'bad subscription');
+    // One device per sign-in: a new subscription replaces the session's old one.
+    for (const [k, sub] of await this.storage.list({ prefix: 'sub:' })) if (sub.sess === sess.id) await this.storage.delete(k);
     await this.storage.put('sub:' + b64u(await sha256(endpoint)), {
       endpoint, p256dh: keys.p256dh, auth: keys.auth, approver: sess.approver, sess: sess.id, created: now(),
     });
@@ -1326,6 +1341,7 @@ export class State {
             Urgency: msg.silent ? 'normal' : 'high',
           },
           body: await encryptPush(body, b64uDecode(sub.p256dh), b64uDecode(sub.auth)),
+          signal: AbortSignal.timeout(5000),
         });
         // The device dropped the subscription.
         if (res.status === 404 || res.status === 410) await this.storage.delete(k);
@@ -1666,7 +1682,7 @@ function texts(lang) {
     lang: 'en', hold_ask: 'Asks to hold it', hold: 'held', hold_idle: 'between uses', hold_revoke: 'Revoke hold', hold_revoked_by: 'Hold revoked by',
     vault_reused: 'held secret used again', vault_call: 'Call',
     window_used: 'approved window used again', uses_since: 'Uses since the last message', window_revoke: 'Revoke window', window_revoked_by: 'Window revoked by',
-    pair_title: 'Pair a device with the app', pair_code: 'Code', pair_hint: 'Only confirm if the device you are pairing shows this code.', pair_button: 'Pair device',
+    pair_title: 'Pair a device with the app', pair_code: 'Code', pair_hint: 'Only confirm if you are pairing your own device and it shows this code: it will act as you.', pair_button: 'Pair device',
     status: { revoked: 'Hold revoked', approved: 'Approved', denied: 'Denied', expired: 'Already expired', pending: 'Noted, waiting for more approvals', unknown: 'Unknown request', passkey_required: 'This server needs your passkey: use the 🔑 button' },
   };
   if (lang !== 'nl') return en;
@@ -1688,7 +1704,7 @@ function texts(lang) {
     lang: 'nl', hold_ask: 'Vraagt om vast te houden', hold: 'vastgehouden', hold_idle: 'tussen gebruik', hold_revoke: 'Intrekken', hold_revoked_by: 'Ingetrokken door',
     vault_reused: 'vastgehouden geheim opnieuw gebruikt', vault_call: 'Aanroep',
     window_used: 'goedgekeurd venster opnieuw gebruikt', uses_since: 'Keer gebruikt sinds vorige melding', window_revoke: 'Venster intrekken', window_revoked_by: 'Venster ingetrokken door',
-    pair_title: 'Apparaat koppelen aan de app', pair_code: 'Code', pair_hint: 'Bevestig alleen als het apparaat dat je koppelt deze code toont.', pair_button: 'Apparaat koppelen',
+    pair_title: 'Apparaat koppelen aan de app', pair_code: 'Code', pair_hint: 'Bevestig alleen als je je eigen apparaat koppelt en het deze code toont: het handelt dan namens jou.', pair_button: 'Apparaat koppelen',
     status: { revoked: 'Ingetrokken', approved: 'Goedgekeurd', denied: 'Geweigerd', expired: 'Al verlopen', pending: 'Genoteerd, wacht op meer akkoorden', unknown: 'Onbekend verzoek', passkey_required: 'Deze server vraagt je passkey: gebruik de 🔑-knop' },
   };
 }
@@ -1736,6 +1752,12 @@ function b64uDecode(s) {
 // ------------------------------------------------------------------ app helpers
 
 const APP_COOKIE = '__Host-ra';
+
+// "<kind><id><choice>", as in the Telegram buttons' callback data.
+function decisionOf(r) {
+  if (!/^[rexpvshgq]$/.test(r.kind) || !isHex32(r.id) || !/^[aodb]$/.test(r.choice)) throw new HttpError(400, 'bad decision');
+  return r.kind + r.id + r.choice;
+}
 
 function isHex32(v) {
   return typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
@@ -2674,9 +2696,9 @@ const APP_PAGE = `<!DOCTYPE html>
 
   // Passkeys this browser paired, so the prompt offers those first.
   function known() { try { return JSON.parse(localStorage.getItem('ra-passkeys') || '[]'); } catch (e) { return []; } }
-  async function sign(purpose) {
+  async function sign(purpose, extra) {
     if (!window.PublicKeyCredential) throw new Error(t.unsupported);
-    var c = await api('/app/api/challenge', { purpose: purpose });
+    var c = await api('/app/api/challenge', Object.assign({ purpose: purpose }, extra));
     var cred = await navigator.credentials.get({ publicKey: {
       challenge: unb64u(c.challenge), rpId: location.hostname, userVerification: 'required', timeout: 120000,
       allowCredentials: known().map(function (id) { return { type: 'public-key', id: unb64u(id) }; })
@@ -2732,7 +2754,7 @@ const APP_PAGE = `<!DOCTYPE html>
     busy(true); msg('');
     try {
       var body = { kind: item.kind, id: item.id, choice: choice };
-      if (choice !== 'd') body.assertion = await sign('decide');
+      if (choice !== 'd') body.assertion = await sign('decide', body);
       var r = await api('/app/api/decide', body);
       busy(false);
       msg(t.status[r.status] || r.status, r.status === 'approved' || r.status === 'pending' ? 'ok' : '');
