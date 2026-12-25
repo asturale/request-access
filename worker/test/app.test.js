@@ -251,7 +251,7 @@ test('signing in checks the passkey signature, site, user verification and chall
 
 test('push: subscribe, an encrypted notification per request, deciding in the app', async () => {
   const refused = await api('/app/api/push', { endpoint: 'https://permanently-removed.invalid/fcm/send/x', keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } }, cookie);
-  assert.deepEqual([refused.status, refused.data.error], [400, 'unsupported push service']);
+  assert.deepEqual([refused.status, refused.data.error], [400, 'unsupported push service: permanently-removed.invalid']);
   assert.equal((await api('/app/api/push/test', {}, cookie)).data.sent, 0, 'nothing to send to yet');
   assert.equal((await api('/app/api/push', { endpoint: ENDPOINT, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } })).status, 401);
   const state0 = await api('/app/api/state', undefined, cookie);

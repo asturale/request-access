@@ -49,10 +49,9 @@ request, such as "SSH login on web1"; the details are in the app.
 Only the browsers' own push services are accepted as subscription addresses.
 Each sign-in keeps one subscription. Signing out, or a sign-in expiring,
 removes it. On Android, Chromium-based browsers deliver push through Google
-Play services. Brave on Android cannot receive web push at all (it hands out
-an address on a `.invalid` host, which the Worker refuses); Brave on a computer
-needs "Use Google services for push messaging". The app says so and offers a
-**Send a test notification** button that shows what the push service answered.
+Play services; Brave on a computer needs "Use Google services for push
+messaging". When the Worker refuses a subscription the app names the refused
+host, and **Send a test notification** shows what the push service answered.
 A push counts as delivered once the push service accepts it,
 even if the device is off; without Telegram, such a request waits until it
 expires instead of failing at once.
