@@ -250,7 +250,9 @@ test('signing in checks the passkey signature, site, user verification and chall
 });
 
 test('push: subscribe, an encrypted notification per request, deciding in the app', async () => {
-  assert.equal((await api('/app/api/push', { endpoint: 'https://evil.test/x', keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } }, cookie)).status, 400);
+  const refused = await api('/app/api/push', { endpoint: 'https://permanently-removed.invalid/fcm/send/x', keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } }, cookie);
+  assert.deepEqual([refused.status, refused.data.error], [400, 'unsupported push service']);
+  assert.equal((await api('/app/api/push/test', {}, cookie)).data.sent, 0, 'nothing to send to yet');
   assert.equal((await api('/app/api/push', { endpoint: ENDPOINT, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } })).status, 401);
   const state0 = await api('/app/api/state', undefined, cookie);
   assert.equal(state0.status, 200);
@@ -267,6 +269,10 @@ test('push: subscribe, an encrypted notification per request, deciding in the ap
   assert.equal(pushes[0].headers.urgency, 'high');
   checkVapid(pushes[0].headers, state0.data.push_key);
   const note = decryptPush(pushes[0].body);
+  // The test button reaches this device and says what the push service answered.
+  const test = await api('/app/api/push/test', {}, cookie);
+  assert.deepEqual(test.data, { sent: 1, statuses: [201] });
+  assert.equal(decryptPush(pushes[1].body).tag, 'test');
   assert.deepEqual(note, { title: '🔐 SSH login on web1', tag: req.id, silent: false });
 
   const state = (await api('/app/api/state', undefined, cookie)).data;
