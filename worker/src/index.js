@@ -1355,8 +1355,8 @@ export class State {
           body: await encryptPush(body, b64uDecode(sub.p256dh), b64uDecode(sub.auth)),
           signal: AbortSignal.timeout(5000),
         });
-        // The device dropped the subscription.
         statuses.push(res.status);
+        // The device dropped the subscription.
         if (res.status === 404 || res.status === 410) await this.storage.delete(k);
         else if (!res.ok) console.error(`push failed: ${res.status}`);
         return res.ok;
@@ -2837,7 +2837,7 @@ const APP_PAGE = `<!DOCTYPE html>
       sub = await Promise.race([
         reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64u(state.push_key) }),
         new Promise(function (ok, no) { setTimeout(function () { no(new Error(t.push_hang)); }, 20000); })
-      ]).catch(function (e) { throw new Error(/push service|timeout/i.test(e.message) ? t.push_hang : e.message); });
+      ]).catch(function (e) { throw /push service|timeout/i.test(e.message) ? new Error(t.push_hang) : e; });
     }
     try { await api('/app/api/push', sub.toJSON()); } catch (e) {
       // Drop an address the Worker will not use, so the next start asks the browser again.
@@ -2849,7 +2849,7 @@ const APP_PAGE = `<!DOCTYPE html>
 
   $('notify').addEventListener('click', async function () {
     var perm = await Notification.requestPermission();
-    if (perm === 'granted') { try { await subscribe(); msg(t.notify_on, 'ok'); } catch (e) { failed(e); } }
+    if (perm === 'granted') { try { await subscribe(); msg(t.notify_on, 'ok'); } catch (e) { if (e.message === t.push_hang) { busy(false); msg(e.message, 'bad'); } else failed(e); } }
     else msg(perm === 'denied' ? t.notify_blocked : t.notify_unsupported, 'bad');
   });
   $('test').addEventListener('click', async function () {

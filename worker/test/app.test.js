@@ -269,10 +269,16 @@ test('push: subscribe, an encrypted notification per request, deciding in the ap
   assert.equal(pushes[0].headers.urgency, 'high');
   checkVapid(pushes[0].headers, state0.data.push_key);
   const note = decryptPush(pushes[0].body);
-  // The test button reaches this device and says what the push service answered.
+  // The test button reaches this device only, and says what the push service answered.
+  const second = await signIn();
+  assert.equal((await api('/app/api/push', { endpoint: ENDPOINT + '-other', keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } }, second)).status, 200);
+  pushes.length = 0;
   const test = await api('/app/api/push/test', {}, cookie);
   assert.deepEqual(test.data, { sent: 1, statuses: [201] });
-  assert.equal(decryptPush(pushes[1].body).tag, 'test');
+  assert.deepEqual(pushes.map((p) => p.url), [ENDPOINT]);
+  assert.equal(decryptPush(pushes[0].body).tag, 'test');
+  assert.equal((await api('/app/api/push/test', {})).status, 401);
+  await api('/app/api/logout', {}, second);
   assert.deepEqual(note, { title: '🔐 SSH login on web1', tag: req.id, silent: false });
 
   const state = (await api('/app/api/state', undefined, cookie)).data;
