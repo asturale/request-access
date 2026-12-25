@@ -1106,6 +1106,14 @@ export class State {
       }
       case '/app/api/decide': return this.appDecide(await this.appSession(request), r, url);
       case '/app/api/push': return this.appSubscribe(await this.appSession(request), r);
+      case '/app/api/push/test': {
+        // A test notification to this device, with what the push service answered.
+        const sess = await this.appSession(request);
+        const statuses = [];
+        const t = texts((await this.config()).lang);
+        const sent = await this.push([sess.approver], { title: `🔔 ${t.push_test}`, tag: 'test', silent: false }, sess.id, statuses);
+        return json({ sent, statuses });
+      }
     }
     throw new HttpError(404, 'not found');
   }
@@ -1310,7 +1318,13 @@ export class State {
   async appSubscribe(sess, r) {
     const endpoint = pushEndpoint(r.endpoint);
     const keys = r.keys || {};
-    if (!endpoint || !isB64u(keys.p256dh, 87, 87) || !isB64u(keys.auth, 22, 22)) throw new HttpError(400, 'bad subscription');
+    // Names the refused host (a push service, nothing secret), so the app can say which.
+    if (!endpoint) {
+      let host = '?';
+      try { host = new URL(String(r.endpoint)).hostname.slice(0, 100); } catch {}
+      throw new HttpError(400, `unsupported push service: ${host}`);
+    }
+    if (!isB64u(keys.p256dh, 87, 87) || !isB64u(keys.auth, 22, 22)) throw new HttpError(400, 'bad subscription');
     // One device per sign-in: a new subscription replaces the session's old one.
     for (const [k, sub] of await this.storage.list({ prefix: 'sub:' })) if (sub.sess === sess.id) await this.storage.delete(k);
     await this.storage.put('sub:' + b64u(await sha256(endpoint)), {
@@ -1324,8 +1338,10 @@ export class State {
   // Web Push (RFC 8030) to the approvers' app devices. The message is
   // encrypted for each device (RFC 8291), so the push service only relays
   // ciphertext. Returns how many devices accepted it.
-  async push(approvers, msg) {
-    const subs = [...(await this.storage.list({ prefix: 'sub:' }))].filter(([, s]) => approvers.includes(s.approver));
+  // sessId: only that sign-in's device (the app's test button). Returns how
+  // many devices accepted it; statuses has the push services' answers.
+  async push(approvers, msg, sessId = '', statuses = []) {
+    const subs = [...(await this.storage.list({ prefix: 'sub:' }))].filter(([, s]) => approvers.includes(s.approver) && (!sessId || s.sess === sessId));
     if (!subs.length) return 0;
     const v = await this.vapid();
     const body = new TextEncoder().encode(JSON.stringify(msg));
@@ -1343,11 +1359,13 @@ export class State {
           body: await encryptPush(body, b64uDecode(sub.p256dh), b64uDecode(sub.auth)),
           signal: AbortSignal.timeout(5000),
         });
+        statuses.push(res.status);
         // The device dropped the subscription.
         if (res.status === 404 || res.status === 410) await this.storage.delete(k);
         else if (!res.ok) console.error(`push failed: ${res.status}`);
         return res.ok;
       } catch (e) {
+        statuses.push(String(e.name || e));
         console.error(`push failed: ${e}`);
         return false;
       }
@@ -1682,6 +1700,7 @@ function texts(lang) {
     lang: 'en', hold_ask: 'Asks to hold it', hold: 'held', hold_idle: 'between uses', hold_revoke: 'Revoke hold', hold_revoked_by: 'Hold revoked by',
     vault_reused: 'held secret used again', vault_call: 'Call',
     window_used: 'approved window used again', uses_since: 'Uses since the last message', window_revoke: 'Revoke window', window_revoked_by: 'Window revoked by',
+    push_test: 'Test notification from Request Access',
     pair_title: 'Pair a device with the app', pair_code: 'Code', pair_hint: 'Only confirm if you are pairing your own device and it shows this code: it will act as you.', pair_button: 'Pair device',
     status: { revoked: 'Hold revoked', approved: 'Approved', denied: 'Denied', expired: 'Already expired', pending: 'Noted, waiting for more approvals', unknown: 'Unknown request', passkey_required: 'This server needs your passkey: use the 🔑 button' },
   };
@@ -1704,6 +1723,7 @@ function texts(lang) {
     lang: 'nl', hold_ask: 'Vraagt om vast te houden', hold: 'vastgehouden', hold_idle: 'tussen gebruik', hold_revoke: 'Intrekken', hold_revoked_by: 'Ingetrokken door',
     vault_reused: 'vastgehouden geheim opnieuw gebruikt', vault_call: 'Aanroep',
     window_used: 'goedgekeurd venster opnieuw gebruikt', uses_since: 'Keer gebruikt sinds vorige melding', window_revoke: 'Venster intrekken', window_revoked_by: 'Venster ingetrokken door',
+    push_test: 'Testmelding van Request Access',
     pair_title: 'Apparaat koppelen aan de app', pair_code: 'Code', pair_hint: 'Bevestig alleen als je je eigen apparaat koppelt en het deze code toont: het handelt dan namens jou.', pair_button: 'Apparaat koppelen',
     status: { revoked: 'Ingetrokken', approved: 'Goedgekeurd', denied: 'Geweigerd', expired: 'Al verlopen', pending: 'Genoteerd, wacht op meer akkoorden', unknown: 'Onbekend verzoek', passkey_required: 'Deze server vraagt je passkey: gebruik de 🔑-knop' },
   };
@@ -2628,7 +2648,7 @@ const APP_PAGE = `<!DOCTYPE html>
     <div id="open"></div>
     <h2 id="activetitle"></h2>
     <div id="active"></div>
-    <p class="muted"><span id="who"></span> <button id="logout" class="link"></button></p>
+    <p class="muted"><span id="who"></span> <button id="test" class="link"></button> <button id="logout" class="link"></button></p>
   </section>
   <p id="msg" role="status"></p>
 </main>
@@ -2645,6 +2665,9 @@ const APP_PAGE = `<!DOCTYPE html>
       notify: 'Turn on notifications', notify_blocked: 'Notifications are blocked in the browser settings for this site.',
       notify_unsupported: 'This browser cannot receive push notifications.', notify_on: 'Notifications are on.',
       expires: 'Expires ', until: 'Until ', who: 'Signed in on', logout: 'Sign out',
+      test: 'Send a test notification', test_sent: 'Test notification sent. Nothing arrived? Check the notification settings of the browser and the phone.',
+      test_none: 'This device is not signed up for notifications yet.', test_refused: 'The push service refused the notification: ',
+      push_hang: 'This browser could not sign up for push notifications with a push service the app accepts.',
       cancelled: 'Cancelled or not allowed. Try again.', unsupported: 'This browser cannot use passkeys.', failed: 'Failed: ',
       status: { approved: 'Approved', denied: 'Denied', revoked: 'Revoked', expired: 'Already expired', pending: 'Noted, waiting for more approvals', unknown: 'Already handled', passkey_required: 'This server needs your passkey: use the 🔑 button' }
     },
@@ -2657,6 +2680,9 @@ const APP_PAGE = `<!DOCTYPE html>
       notify: 'Meldingen aanzetten', notify_blocked: 'Meldingen zijn voor deze site geblokkeerd in de browserinstellingen.',
       notify_unsupported: 'Deze browser kan geen pushmeldingen ontvangen.', notify_on: 'Meldingen staan aan.',
       expires: 'Verloopt ', until: 'Tot ', who: 'Ingelogd op', logout: 'Uitloggen',
+      test: 'Testmelding sturen', test_sent: 'Testmelding verstuurd. Komt er niets? Kijk dan bij de meldingsinstellingen van de browser en de telefoon.',
+      test_none: 'Dit apparaat is nog niet aangemeld voor meldingen.', test_refused: 'De pushdienst weigerde de melding: ',
+      push_hang: 'Deze browser kon zich niet aanmelden voor pushmeldingen bij een pushdienst die de app accepteert.',
       cancelled: 'Geannuleerd of niet toegestaan. Probeer opnieuw.', unsupported: 'Deze browser kan geen passkeys gebruiken.', failed: 'Mislukt: ',
       status: { approved: 'Goedgekeurd', denied: 'Geweigerd', revoked: 'Ingetrokken', expired: 'Al verlopen', pending: 'Genoteerd, wacht op meer akkoorden', unknown: 'Al afgehandeld', passkey_required: 'Deze server vraagt je passkey: gebruik de 🔑-knop' }
     }
@@ -2667,7 +2693,7 @@ const APP_PAGE = `<!DOCTYPE html>
   document.documentElement.lang = LANG === 'nl' ? 'nl' : 'en';
   $('intro').textContent = t.intro; $('login').textContent = t.login; $('pair').textContent = t.pair;
   $('devlabel').textContent = t.devlabel; $('pairtext').textContent = t.pairtext; $('notify').textContent = t.notify;
-  $('opentitle').textContent = t.open; $('activetitle').textContent = t.active; $('logout').textContent = t.logout;
+  $('opentitle').textContent = t.open; $('activetitle').textContent = t.active; $('logout').textContent = t.logout; $('test').textContent = t.test;
   var ua = navigator.userAgent;
   $('devname').value = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iPhone' : /Windows/.test(ua) ? 'Windows' : /Mac/.test(ua) ? 'Mac' : 'Linux';
 
@@ -2798,7 +2824,7 @@ const APP_PAGE = `<!DOCTYPE html>
     // Once per start; the button asks for permission (that needs a tap).
     if (pushTried || !('serviceWorker' in navigator) || !('PushManager' in window)) return;
     pushTried = true;
-    if (Notification.permission === 'granted') subscribe().catch(function (e) { msg(t.failed + e.message, 'bad'); });
+    if (Notification.permission === 'granted') subscribe().catch(function (e) { msg(e.message.indexOf(t.push_hang) === 0 ? e.message : t.failed + e.message, 'bad'); });
     else $('notify').hidden = false;
   }
 
@@ -2810,15 +2836,34 @@ const APP_PAGE = `<!DOCTYPE html>
     var sub = await reg.pushManager.getSubscription();
     var key = sub && sub.options.applicationServerKey;
     if (sub && (!key || b64u(key) !== state.push_key)) { await sub.unsubscribe(); sub = null; }
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64u(state.push_key) });
-    await api('/app/api/push', sub.toJSON());
+    // Some browsers never answer when their push service is off.
+    if (!sub) {
+      sub = await Promise.race([
+        reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64u(state.push_key) }),
+        new Promise(function (ok, no) { setTimeout(function () { no(new Error(t.push_hang)); }, 20000); })
+      ]).catch(function (e) { throw /push service|timeout/i.test(e.message) ? new Error(t.push_hang) : e; });
+    }
+    try { await api('/app/api/push', sub.toJSON()); } catch (e) {
+      // Drop an address the Worker will not use, so the next start asks the browser again.
+      if (e.status === 400) { await sub.unsubscribe(); throw new Error(/^unsupported push service/.test(e.message) ? t.push_hang + ' (' + e.message + ')' : e.message); }
+      throw e;
+    }
     $('notify').hidden = true;
   }
 
   $('notify').addEventListener('click', async function () {
     var perm = await Notification.requestPermission();
-    if (perm === 'granted') { try { await subscribe(); msg(t.notify_on, 'ok'); } catch (e) { failed(e); } }
+    if (perm === 'granted') { try { await subscribe(); msg(t.notify_on, 'ok'); } catch (e) { if (e.message.indexOf(t.push_hang) === 0) { busy(false); msg(e.message, 'bad'); } else failed(e); } }
     else msg(perm === 'denied' ? t.notify_blocked : t.notify_unsupported, 'bad');
+  });
+  $('test').addEventListener('click', async function () {
+    busy(true); msg('');
+    try {
+      var r = await api('/app/api/push/test', {});
+      busy(false);
+      if (r.sent) msg(t.test_sent, 'ok');
+      else msg(r.statuses.length ? t.test_refused + r.statuses.join(', ') : t.test_none, 'bad');
+    } catch (e) { failed(e); }
   });
   $('login').addEventListener('click', login);
   $('pair').addEventListener('click', pair);
