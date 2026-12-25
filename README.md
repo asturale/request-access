@@ -205,6 +205,13 @@ Approving then means opening the link in the Telegram message and confirming
 with Face ID, fingerprint or device PIN; the server verifies the signature
 itself. See [docs/PASSKEYS.md](docs/PASSKEYS.md).
 
+### Approver app
+
+Open `https://<worker>/app/` on your phone to approve without Telegram: pair
+the device once, then requests arrive as push notifications and can be
+decided in the app. Telegram keeps working alongside it. See
+[docs/APP.md](docs/APP.md).
+
 ### Secrets vault
 
 Store API tokens on a server so that nobody there, root included, can read

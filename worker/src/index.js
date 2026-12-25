@@ -1,7 +1,8 @@
 // Request Access -- Cloudflare Worker.
 //
 // The Worker is the only party that can approve anything: it receives access
-// requests from enrolled hosts, asks the approver on Telegram, and returns a
+// requests from enrolled hosts, asks the approver (on Telegram and/or in the
+// approver app, see docs/APP.md), and returns a
 // grant signed with a key that never leaves the Worker. Hosts only hold the
 // matching public key, so a compromised host cannot mint its own approvals.
 //
@@ -13,13 +14,17 @@
 // All state lives in a single Durable Object (strongly consistent, unlike KV,
 // whose cross-location reads can lag by up to a minute).
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const MAX_SKEW = 60; // seconds between a signed request's timestamp and now
 const NONCE_TTL = 600; // seconds a request nonce is remembered (replay protection)
 const MAX_PENDING_ENROLLMENTS = 3;
 const VAULT_TIMEOUT = 300; // seconds a vault request stays open (unlocking a password manager takes a moment)
 const MAX_PENDING_VAULT = 10; // open vault requests per host
 const REUSE_NOTIFY_EVERY = 60; // seconds between reports of a window being used again
+const MAX_PENDING_PAIRINGS = 3;
+const APP_SESSION_IDLE = 30 * 86400; // an app sign-in lasts this long after its last use
+const APP_SESSION_MAX = 90 * 86400; // and never longer than this
+const APP_CHALLENGE_TTL = 120; // seconds to answer a passkey prompt in the app
 
 const DEFAULT_CONFIG = {
   lang: 'en',
@@ -62,6 +67,7 @@ export class State {
     const url = new URL(request.url);
     const p = url.pathname;
     const m = request.method;
+    this.origin = url.origin; // VAPID contact for push services
     await this.sweep();
 
     if (m === 'GET' && p === '/v1/info') {
@@ -88,6 +94,9 @@ export class State {
     if (m === 'GET' && (mm = p.match(/^\/vault\/(setup|trust|release)\/([0-9a-f]{32})$/))) return this.vaultPage(mm[1], mm[2]);
     if (m === 'GET' && (mm = p.match(/^\/v1\/vault\/page\/(setup|trust|release)\/([0-9a-f]{32})$/))) return this.vaultInfo(mm[1], mm[2]);
     if (m === 'POST' && (mm = p.match(/^\/v1\/vault\/page\/(setup|trust|release)\/([0-9a-f]{32})$/))) return this.vaultSubmit(mm[1], mm[2], await request.text());
+
+    // The approver app: its own sign-in (passkey + cookie), see docs/APP.md.
+    if (p === '/app' || p.startsWith('/app/')) return this.app(request, url);
 
     // Everything below requires a signed request.
     const body = m === 'GET' ? '' : await request.text();
@@ -206,12 +215,7 @@ export class State {
       if (req.window_sudo) keyboard.push([{ text: `✅ ${t.with_sudo} (${fmtDuration(req.window, cfg.lang)} / sudo ${fmtDuration(req.window_sudo, cfg.lang)})`, callback_data: `r:${id}:b` }]);
     }
     keyboard.push([{ text: `❌ ${t.deny}`, callback_data: `r:${id}:d` }]);
-    const sent = await this.telegram('sendMessage', {
-      chat_id: req.chat,
-      text: lines.join('\n'),
-      parse_mode: 'HTML',
-      reply_markup: { inline_keyboard: keyboard },
-    });
+    const sent = await this.announce(req.approvers, req.chat, id, lines.join('\n'), keyboard);
     req.message_id = sent && sent.message_id;
     req.text = lines.join('\n');
     req.keyboard = keyboard;
@@ -282,6 +286,7 @@ export class State {
       };
       req.grant = await this.sign(payload);
       req.status = 'approved';
+      req.once = once;
       req.grant_exp = payload.exp;
       // "SSH + sudo": only if every approval asked for it (or the passkey
       // signed it; the host checks that signature itself).
@@ -355,13 +360,8 @@ export class State {
     if (tty) lines.push(`TTY: <code>${esc(tty)}</code>`);
     if (detail) lines.push(`<code>${esc(detail)}</code>`);
     if (uses > 1) lines.push(`${esc(t.uses_since)}: ${uses}`);
-    await this.telegram('sendMessage', {
-      chat_id: req.chat || this.env.TELEGRAM_CHAT_ID,
-      text: lines.join('\n'),
-      parse_mode: 'HTML',
-      disable_notification: true,
-      reply_markup: grantRevokeButton(id, t),
-    });
+    await this.announce(req.approvers || defaultApprovers(this.env), req.chat || this.env.TELEGRAM_CHAT_ID, id, lines.join('\n'),
+      grantRevokeButton(id, t).inline_keyboard, true);
     // Re-read: a Revoke that landed meanwhile must win.
     const cur = await this.storage.get('req:' + id);
     if (!cur || cur.revoked) return json({ status: 'revoked' });
@@ -426,20 +426,14 @@ export class State {
       `${esc(t.label)}: <code>${esc(label)}</code>`,
       esc(t.register_hint),
     ].join('\n');
-    const sent = await this.telegram('sendMessage', {
-      chat_id: this.env.TELEGRAM_CHAT_ID,
-      text,
-      parse_mode: 'HTML',
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: `🔑 ${t.register_button}`, url: `${url.origin}/register/${id}` }],
-          [{ text: `❌ ${t.deny}`, callback_data: `p:${id}:d` }],
-        ],
-      },
-    });
+    const keyboard = [
+      [{ text: `🔑 ${t.register_button}`, url: `${url.origin}/register/${id}` }],
+      [{ text: `❌ ${t.deny}`, callback_data: `p:${id}:d` }],
+    ];
+    const sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, text, keyboard);
     const reg = {
       id, host: caller.name, label, challenge: r.challenge, rp_id: r.rp_id, exclude,
-      status: 'pending', created: now(), expires: now() + 600, message_id: sent && sent.message_id, text,
+      status: 'pending', created: now(), expires: now() + 600, message_id: sent && sent.message_id, text, keyboard,
     };
     await this.storage.put('reg:' + id, reg);
     await this.scheduleAlarm(reg.expires);
@@ -530,20 +524,14 @@ export class State {
       `${esc(t.fingerprint)}: <code>${esc(host.fp)}</code>`,
       esc(t.register_hint),
     ].join('\n');
-    const sent = await this.telegram('sendMessage', {
-      chat_id: this.env.TELEGRAM_CHAT_ID,
-      text,
-      parse_mode: 'HTML',
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: `🗝️ ${kind === 'setup' ? t.vault_setup_button : t.vault_trust_button}`, url: `${url.origin}/vault/${kind}/${id}` }],
-          [{ text: `❌ ${t.deny}`, callback_data: `s:${id}:d` }],
-        ],
-      },
-    });
+    const keyboard = [
+      [{ text: `🗝️ ${kind === 'setup' ? t.vault_setup_button : t.vault_trust_button}`, url: `${url.origin}/vault/${kind}/${id}` }],
+      [{ text: `❌ ${t.deny}`, callback_data: `s:${id}:d` }],
+    ];
+    const sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, text, keyboard);
     const set = {
       id, kind, host: caller.name, host_key: host.key, host_fp: host.fp,
-      status: 'pending', created: now(), expires: now() + 900, message_id: sent && sent.message_id, text,
+      status: 'pending', created: now(), expires: now() + 900, message_id: sent && sent.message_id, text, keyboard,
     };
     await this.storage.put('vset:' + id, set);
     await this.scheduleAlarm(set.expires);
@@ -623,17 +611,11 @@ export class State {
       lines.push(`🌐 ${esc(t.vault_call)}: <b>${esc(call.method)}</b> <code>${esc(call.path)}</code>`);
       if (call.body) lines.push(`<code>${esc(call.body.length > 300 ? call.body.slice(0, 299) + '…' : call.body)}</code>`);
     }
-    const sent = await this.telegram('sendMessage', {
-      chat_id: this.env.TELEGRAM_CHAT_ID,
-      text: lines.join('\n'),
-      parse_mode: 'HTML',
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: `🔓 ${t.vault_release}`, url: `${url.origin}/vault/release/${id}` }],
-          [{ text: `❌ ${t.deny}`, callback_data: `v:${id}:d` }],
-        ],
-      },
-    });
+    req.keyboard = [
+      [{ text: `🔓 ${t.vault_release}`, url: `${url.origin}/vault/release/${id}` }],
+      [{ text: `❌ ${t.deny}`, callback_data: `v:${id}:d` }],
+    ];
+    const sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, lines.join('\n'), req.keyboard);
     req.message_id = sent && sent.message_id;
     req.text = lines.join('\n');
     await this.storage.put('vreq:' + id, req);
@@ -685,13 +667,7 @@ export class State {
     ];
     if (reason) lines.push(`${esc(t.reason)}: ${esc(reason)}`);
     if (detail) lines.push(`<code>${esc(detail)}</code>`);
-    await this.telegram('sendMessage', {
-      chat_id: this.env.TELEGRAM_CHAT_ID,
-      text: lines.join('\n'),
-      parse_mode: 'HTML',
-      disable_notification: true,
-      reply_markup: revokeButton(id, t),
-    });
+    await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, lines.join('\n'), revokeButton(id, t).inline_keyboard, true);
     // Re-read: a Revoke may have landed while the message was sent, and
     // must neither be overwritten nor be answered with "held".
     const cur = await this.storage.get('vreq:' + id);
@@ -831,20 +807,14 @@ export class State {
       `${esc(t.fingerprint)}: <code>${esc(fp)}</code>`,
       esc(t.compare),
     ].join('\n');
-    const sent = await this.telegram('sendMessage', {
-      chat_id: this.env.TELEGRAM_CHAT_ID,
-      text,
-      parse_mode: 'HTML',
-      reply_markup: {
-        inline_keyboard: [[
-          { text: `✅ ${t.add}`, callback_data: `e:${id}:a` },
-          { text: `❌ ${t.deny}`, callback_data: `e:${id}:d` },
-        ]],
-      },
-    });
+    const keyboard = [[
+      { text: `✅ ${t.add}`, callback_data: `e:${id}:a` },
+      { text: `❌ ${t.deny}`, callback_data: `e:${id}:d` },
+    ]];
+    const sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, text, keyboard);
     const enr = {
       id, name, key: r.key, fp, status: 'pending', created: now(),
-      expires: now() + 600, message_id: sent && sent.message_id, text,
+      expires: now() + 600, message_id: sent && sent.message_id, text, keyboard,
     };
     await this.storage.put('enr:' + id, enr);
     await this.scheduleAlarm(enr.expires);
@@ -907,20 +877,14 @@ export class State {
     }
     const id = randomHex(16);
     const text = `⚙️ <b>${esc(t.admin_change)}</b>\n<code>${esc(summary)}</code>`;
-    const sent = await this.telegram('sendMessage', {
-      chat_id: this.env.TELEGRAM_CHAT_ID,
-      text,
-      parse_mode: 'HTML',
-      reply_markup: {
-        inline_keyboard: [[
-          { text: `✅ ${t.confirm}`, callback_data: `x:${id}:a` },
-          { text: `❌ ${t.deny}`, callback_data: `x:${id}:d` },
-        ]],
-      },
-    });
+    const keyboard = [[
+      { text: `✅ ${t.confirm}`, callback_data: `x:${id}:a` },
+      { text: `❌ ${t.deny}`, callback_data: `x:${id}:d` },
+    ]];
+    const sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, text, keyboard);
     const act = {
       id, action: r.action, name: r.name, config: r.config, status: 'pending',
-      created: now(), expires: now() + 600, message_id: sent && sent.message_id, text,
+      created: now(), expires: now() + 600, message_id: sent && sent.message_id, text, keyboard,
     };
     await this.storage.put('act:' + id, act);
     await this.scheduleAlarm(act.expires);
@@ -966,78 +930,97 @@ export class State {
     const cq = update.callback_query;
     if (!cq) return json({ ok: true });
     const t = texts((await this.config()).lang);
-    const fromId = String(cq.from && cq.from.id);
-    const denyTap = async () => {
-      await this.telegram('answerCallbackQuery', { callback_query_id: cq.id, text: t.not_allowed });
-      return json({ ok: true });
-    };
-    const m = /^([rexpvshg]):([0-9a-f]{32}):([aodb])$/.exec(cq.data || '');
-    let result = 'unknown';
-    if (m) {
-      const [, kind, id, choice] = m;
-      // "SSH + sudo" only exists on access requests.
-      if (choice === 'b' && kind !== 'r') return denyTap();
-      // Access requests are approved by their route's approvers; enrolling
-      // hosts and admin changes only by the default approvers.
-      if (kind === 'r') {
-        const req = await this.storage.get('req:' + id);
-        const allowed = req ? req.approvers || defaultApprovers(this.env) : [];
-        if (!allowed.includes(fromId)) return denyTap();
-        result = await this.decideAccess(req, choice, cq.from);
-      } else if (kind === 'g') {
-        // Revoke an approved window: the route's approvers, like approving.
-        const req = await this.storage.get('req:' + id);
-        const allowed = req ? req.approvers || defaultApprovers(this.env) : [];
-        if (!allowed.includes(fromId)) return denyTap();
-        if (req.status === 'approved' && choice === 'd') {
-          if (!req.revoked) {
-            req.revoked = now();
-            await this.storage.put('req:' + id, req);
-            await this.editDecision(req, `🚫 ${t.window_revoked_by} ${who(cq.from)}`);
-          }
-          result = 'revoked';
-        }
-      } else if (!defaultApprovers(this.env).includes(fromId)) {
-        return denyTap();
-      } else if (kind === 'p') {
-        const reg = await this.storage.get('reg:' + id);
-        if (reg && reg.status === 'pending' && choice === 'd') {
-          reg.status = 'denied';
-          await this.storage.put('reg:' + id, reg);
-          await this.editMsg(reg, `❌ ${t.denied_by} ${who(cq.from)}`);
-        }
-        result = reg ? reg.status : 'unknown';
-      } else if (kind === 'v' || kind === 's') {
-        // Vault messages only carry Deny; releasing needs the page.
-        const k = (kind === 'v' ? 'vreq:' : 'vset:') + id;
-        const v = await this.storage.get(k);
-        if (v && v.status === 'pending' && choice === 'd') {
-          v.status = 'denied';
-          await this.storage.put(k, v);
-          await this.editMsg(v, `❌ ${t.denied_by} ${who(cq.from)}`);
-        }
-        result = v ? v.status : 'unknown';
-      } else if (kind === 'h') {
-        // Revoke a hold: the host drops the secret at its next use.
-        const v = await this.storage.get('vreq:' + id);
-        if (v && v.held && choice === 'd') {
-          if (!v.revoked) {
-            v.revoked = now();
-            await this.storage.put('vreq:' + id, v);
-            await this.editMsg(v, `🚫 ${t.hold_revoked_by} ${who(cq.from)}`);
-          }
-          result = 'revoked';
-        }
-      } else if (kind === 'e') {
-        const enr = await this.storage.get('enr:' + id);
-        if (enr) result = await this.decideEnroll(enr, choice === 'o' ? 'a' : choice, cq.from);
-      } else {
-        const act = await this.storage.get('act:' + id);
-        if (act) result = await this.decideAdmin(act, choice === 'o' ? 'a' : choice, cq.from);
-      }
-    }
-    await this.telegram('answerCallbackQuery', { callback_query_id: cq.id, text: t.status[result] || result });
+    const m = /^([rexpvshgq]):([0-9a-f]{32}):([aodb])$/.exec(cq.data || '');
+    const result = m ? await this.decide(m[1], m[2], m[3], cq.from) : 'unknown';
+    const text = result === 'not_allowed' ? t.not_allowed : t.status[result] || result;
+    await this.telegram('answerCallbackQuery', { callback_query_id: cq.id, text });
     return json({ ok: true });
+  }
+
+  // A tap on a Telegram button or in the app: kind and choice as in the
+  // buttons' callback data, from = { id: approver id, ... } (the Telegram user
+  // id; app devices are paired to one). Returns the request's status, or
+  // 'not_allowed'.
+  async decide(kind, id, choice, from) {
+    const fromId = String(from && from.id);
+    const t = texts((await this.config()).lang);
+    // "SSH + sudo" only exists on access requests.
+    if (choice === 'b' && kind !== 'r') return 'not_allowed';
+    // Access requests are approved by their route's approvers; enrolling
+    // hosts, pairing app devices and admin changes only by the default approvers.
+    if (kind === 'r') {
+      const req = await this.storage.get('req:' + id);
+      const allowed = req ? req.approvers || defaultApprovers(this.env) : [];
+      if (!allowed.includes(fromId)) return 'not_allowed';
+      return this.decideAccess(req, choice, from);
+    }
+    if (kind === 'g') {
+      // Revoke an approved window: the route's approvers, like approving.
+      const req = await this.storage.get('req:' + id);
+      const allowed = req ? req.approvers || defaultApprovers(this.env) : [];
+      if (!allowed.includes(fromId)) return 'not_allowed';
+      if (req.status !== 'approved' || choice !== 'd') return 'unknown';
+      if (!req.revoked) {
+        req.revoked = now();
+        await this.storage.put('req:' + id, req);
+        await this.editDecision(req, `🚫 ${t.window_revoked_by} ${who(from)}`);
+      }
+      return 'revoked';
+    }
+    if (!defaultApprovers(this.env).includes(fromId)) return 'not_allowed';
+    if (kind === 'p') {
+      const reg = await this.storage.get('reg:' + id);
+      if (reg && reg.status === 'pending' && choice === 'd') {
+        reg.status = 'denied';
+        await this.storage.put('reg:' + id, reg);
+        await this.editMsg(reg, `❌ ${t.denied_by} ${who(from)}`);
+      }
+      return reg ? reg.status : 'unknown';
+    }
+    if (kind === 'v' || kind === 's') {
+      // Vault messages only carry Deny; releasing needs the page.
+      const k = (kind === 'v' ? 'vreq:' : 'vset:') + id;
+      const v = await this.storage.get(k);
+      if (v && v.status === 'pending' && choice === 'd') {
+        v.status = 'denied';
+        await this.storage.put(k, v);
+        await this.editMsg(v, `❌ ${t.denied_by} ${who(from)}`);
+      }
+      return v ? v.status : 'unknown';
+    }
+    if (kind === 'h') {
+      // Revoke a hold: the host drops the secret at its next use.
+      const v = await this.storage.get('vreq:' + id);
+      if (!v || !v.held || choice !== 'd') return 'unknown';
+      if (!v.revoked) {
+        v.revoked = now();
+        await this.storage.put('vreq:' + id, v);
+        await this.editMsg(v, `🚫 ${t.hold_revoked_by} ${who(from)}`);
+      }
+      return 'revoked';
+    }
+    if (kind === 'e') {
+      const enr = await this.storage.get('enr:' + id);
+      return enr ? this.decideEnroll(enr, choice === 'o' ? 'a' : choice, from) : 'unknown';
+    }
+    if (kind === 'q') {
+      const pair = await this.storage.get('pair:' + id);
+      return pair ? this.decidePairing(pair, choice === 'o' ? 'a' : choice, from) : 'unknown';
+    }
+    const act = await this.storage.get('act:' + id);
+    return act ? this.decideAdmin(act, choice === 'o' ? 'a' : choice, from) : 'unknown';
+  }
+
+  // Tells the approvers about something: a push to their app devices and a
+  // Telegram message (if a bot is set up). Fails only when neither got through.
+  // Returns the Telegram message, if one was sent.
+  async announce(approvers, chat, id, text, keyboard, silent = false) {
+    const pushed = await this.push(approvers, { title: plain(text.split('\n')[0]), tag: id, silent });
+    const params = { chat_id: chat, text, parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } };
+    if (silent) params.disable_notification = true;
+    const sent = this.env.TELEGRAM_BOT_TOKEN ? await this.telegram('sendMessage', params) : null;
+    if (!sent && !pushed) throw new HttpError(502, 'could not reach the approver');
+    return sent;
   }
 
   async telegram(method, params) {
@@ -1046,11 +1029,10 @@ export class State {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
-    });
+    }).catch((e) => ({ status: String(e), json: async () => ({}) }));
     const data = await res.json().catch(() => ({}));
     if (!data.ok) {
       console.error(`telegram ${method} failed: ${res.status} ${data.description || ''}`);
-      if (method === 'sendMessage') throw new HttpError(502, 'could not reach the approver');
       return null;
     }
     return data.result;
@@ -1066,6 +1048,325 @@ export class State {
     };
     if (markup) params.reply_markup = markup;
     await this.telegram('editMessageText', params);
+  }
+
+  // ---------------------------------------------------------------- app
+
+  // The approver app (docs/APP.md). A device is paired once: it creates a
+  // passkey, and an approver confirms the code it shows (on Telegram or in
+  // the app on a device already paired). Signing in takes that passkey and
+  // gives a cookie. With the cookie the app lists what is open and can deny
+  // or revoke; anything that approves takes the passkey again. Requests from
+  // hosts that pin passkeys are still approved on their own pages, where the
+  // host checks the signature.
+  async app(request, url) {
+    const p = url.pathname;
+    const m = request.method;
+    if (m === 'GET' && p === '/app') return new Response(null, { status: 308, headers: { Location: '/app/' } });
+    if (m === 'GET' && p === '/app/') {
+      const nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
+      const lang = (await this.config()).lang;
+      return new Response(APP_PAGE.replace(/__NONCE__/g, nonce).replace('__LANG__', lang), {
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    if (m === 'GET' && p === '/app/sw.js') return asset(APP_SW, 'text/javascript');
+    if (m === 'GET' && p === '/app/manifest.webmanifest') return asset(APP_MANIFEST, 'application/manifest+json');
+    if (m === 'GET' && p === '/app/icon.svg') return asset(APP_ICON, 'image/svg+xml');
+    if (m === 'GET' && p === '/app/api/state') return this.appState(await this.appSession(request));
+    if (m !== 'POST' || !p.startsWith('/app/api/')) throw new HttpError(404, 'not found');
+    // Only the app's own page may post (the cookie is SameSite=Strict as well).
+    if (request.headers.get('Origin') !== url.origin) throw new HttpError(403, 'bad origin');
+    const r = parseJson(await request.text());
+    switch (p) {
+      case '/app/api/challenge': {
+        // Signing in and pairing need no session; approving is tied to one.
+        // A decision's passkey signature only counts for that request and choice.
+        if (r.purpose === 'decide') return json({ challenge: await this.appChallenge('decide', `${(await this.appSession(request)).id}/${decisionOf(r)}`) });
+        if (r.purpose === 'login' || r.purpose === 'pair') return json({ challenge: await this.appChallenge(r.purpose, '') });
+        throw new HttpError(400, 'bad purpose');
+      }
+      case '/app/api/pair': return this.appPair(r, url);
+      case '/app/api/pair/status': {
+        const pair = isHex32(r.id) && (await this.storage.get('pair:' + r.id));
+        if (!pair) throw new HttpError(404, 'not found');
+        return json({ status: pair.status === 'pending' && now() >= pair.expires ? 'expired' : pair.status });
+      }
+      case '/app/api/login': return this.appLogin(r, url);
+      case '/app/api/logout': {
+        const sess = await this.appSession(request);
+        await this.dropSession(sess.id);
+        return json({ ok: true }, 200, { 'Set-Cookie': `${APP_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0` });
+      }
+      case '/app/api/decide': return this.appDecide(await this.appSession(request), r, url);
+      case '/app/api/push': return this.appSubscribe(await this.appSession(request), r);
+    }
+    throw new HttpError(404, 'not found');
+  }
+
+  // A passkey challenge the app answers within APP_CHALLENGE_TTL. Stateless
+  // (an HMAC with a key kept here), so asking for one stores nothing; each
+  // can be used once (see appAssertion).
+  async appChallenge(purpose, sessId) {
+    const body = `${purpose}.${sessId}.${now() + APP_CHALLENGE_TTL}.${randomHex(16)}`;
+    return b64u(new TextEncoder().encode(`${body}.${await this.appMac(body)}`));
+  }
+
+  async appMac(s) {
+    if (!this._appKey) {
+      let raw = await this.storage.get('app_key');
+      if (!raw) {
+        raw = b64u(crypto.getRandomValues(new Uint8Array(32)));
+        await this.storage.put('app_key', raw);
+      }
+      this._appKey = await crypto.subtle.importKey('raw', b64uDecode(raw), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    }
+    return b64u(new Uint8Array(await crypto.subtle.sign('HMAC', this._appKey, new TextEncoder().encode(s))));
+  }
+
+  // Checks a challenge from client data; returns its one-time nonce.
+  async appCheckChallenge(challenge, purpose, sessId) {
+    let parts = [];
+    try { parts = new TextDecoder().decode(b64uDecode(challenge)).split('.'); } catch {}
+    if (parts.length !== 5) throw new HttpError(400, 'bad challenge');
+    const [p, sid, exp, rnd, mac] = parts;
+    if (!timingSafeEqual(mac, await this.appMac(parts.slice(0, 4).join('.')))) throw new HttpError(400, 'bad challenge');
+    if (p !== purpose || sid !== sessId) throw new HttpError(400, 'challenge for something else');
+    if (now() > Number(exp)) throw new HttpError(400, 'challenge expired, try again');
+    return rnd;
+  }
+
+  // A passkey signature made in the app, checked here (unlike the approve
+  // pages, where the host checks it). Returns the paired device.
+  async appAssertion(a, url, purpose, sessId) {
+    a = parseAssertion(a);
+    const dev = await this.storage.get('dev:' + a.id);
+    if (!dev) throw new HttpError(403, 'this passkey is not paired with the app');
+    const cd = clientDataOf(a.client_data_json);
+    if (cd.type !== 'webauthn.get' || cd.origin !== url.origin) throw new HttpError(400, 'bad client data');
+    const rnd = await this.appCheckChallenge(cd.challenge, purpose, sessId);
+    const ad = b64uDecode(a.authenticator_data);
+    if (b64u(ad.subarray(0, 32)) !== b64u(await sha256(url.hostname))) throw new HttpError(400, 'passkey for another site');
+    // User present and verified (fingerprint, face or PIN).
+    if ((ad[32] & 0x05) !== 0x05) throw new HttpError(400, 'user verification required');
+    const signed = concat(ad, await sha256(b64uDecode(a.client_data_json)));
+    if (!(await verifyPasskey(dev.alg, dev.public_key, b64uDecode(a.signature), signed))) throw new HttpError(403, 'bad passkey signature');
+    // shortcut: the signature counter is not checked (synced passkeys keep it at 0).
+    await this.useNonce('app', rnd);
+    return dev;
+  }
+
+  // A new device: the passkey it just created, waiting for an approver to
+  // confirm the code it shows.
+  async appPair(r, url) {
+    const reg = r.registration || {};
+    if (!isB64u(reg.id, 1, 1400) || !isB64u(reg.public_key, 32, 2048) || !isB64u(reg.client_data_json, 1, 4096) || ![-7, -8, -257].includes(reg.alg)) {
+      throw new HttpError(400, 'bad registration');
+    }
+    const cd = clientDataOf(reg.client_data_json);
+    if (cd.type !== 'webauthn.create' || cd.origin !== url.origin) throw new HttpError(400, 'bad client data');
+    const rnd = await this.appCheckChallenge(cd.challenge, 'pair', '');
+    if (!(await importPasskey(reg.alg, reg.public_key))) throw new HttpError(400, 'bad public key');
+    const pending = (await this.list('pair:')).filter((x) => x.status === 'pending' && now() < x.expires);
+    if (pending.length >= MAX_PENDING_PAIRINGS) throw new HttpError(429, 'too many pending pairings');
+    if (await this.storage.get('dev:' + reg.id)) throw new HttpError(409, 'this passkey is already paired');
+    await this.useNonce('app', rnd);
+    const t = texts((await this.config()).lang);
+    const id = randomHex(16);
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0').replace(/^(...)/, '$1 ');
+    const label = str(r.label, 40) || 'app';
+    const text = [
+      `📱 <b>${esc(t.pair_title)}</b>`,
+      `${esc(t.label)}: <code>${esc(label)}</code>`,
+      `${esc(t.pair_code)}: <b>${esc(code)}</b>`,
+      esc(t.pair_hint),
+    ].join('\n');
+    const keyboard = [[
+      { text: `✅ ${t.pair_button}`, callback_data: `q:${id}:a` },
+      { text: `❌ ${t.deny}`, callback_data: `q:${id}:d` },
+    ]];
+    // Stored before announcing: pairings posted meanwhile see this one in the limit.
+    const pair = {
+      id, label, code, cred: { id: reg.id, alg: reg.alg, public_key: reg.public_key },
+      status: 'pending', created: now(), expires: now() + 600, text, keyboard,
+    };
+    await this.storage.put('pair:' + id, pair);
+    let sent;
+    try {
+      sent = await this.announce(defaultApprovers(this.env), this.env.TELEGRAM_CHAT_ID, id, text, keyboard);
+    } catch (e) {
+      await this.storage.delete('pair:' + id);
+      throw e;
+    }
+    // Re-read: it may have been decided (in the app) meanwhile.
+    const cur = await this.storage.get('pair:' + id);
+    if (cur && sent) await this.storage.put('pair:' + id, { ...cur, message_id: sent.message_id });
+    await this.scheduleAlarm(pair.expires);
+    return json({ id, code, expires: pair.expires });
+  }
+
+  // The device acts for whoever confirmed it.
+  async decidePairing(pair, choice, from) {
+    if (pair.status !== 'pending') return pair.status;
+    if (now() >= pair.expires) return 'expired';
+    const t = texts((await this.config()).lang);
+    if (choice === 'a') {
+      if (await this.storage.get('dev:' + pair.cred.id)) return 'unknown'; // paired meanwhile; never replace a key
+      await this.storage.put('dev:' + pair.cred.id, { ...pair.cred, label: pair.label, approver: String(from.id), added: now() });
+      pair.status = 'approved';
+      await this.editMsg(pair, `✅ ${t.added_by} ${who(from)}`);
+    } else {
+      pair.status = 'denied';
+      await this.editMsg(pair, `❌ ${t.denied_by} ${who(from)}`);
+    }
+    await this.storage.put('pair:' + pair.id, pair);
+    return pair.status;
+  }
+
+  async appLogin(r, url) {
+    const dev = await this.appAssertion(r.assertion, url, 'login', '');
+    const token = b64u(crypto.getRandomValues(new Uint8Array(32)));
+    const id = b64u(await sha256(token));
+    await this.storage.put('sess:' + id, { id, approver: dev.approver, dev: dev.id, label: dev.label, created: now(), seen: now() });
+    return json({ ok: true }, 200, {
+      'Set-Cookie': `${APP_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${APP_SESSION_MAX}`,
+    });
+  }
+
+  // The signed-in session of an app request (only a hash of the cookie is stored).
+  async appSession(request) {
+    const m = /(?:^|;\s*)__Host-ra=([A-Za-z0-9_-]{43})(?:;|$)/.exec(request.headers.get('Cookie') || '');
+    const sess = m && (await this.storage.get('sess:' + b64u(await sha256(m[1]))));
+    if (!sess || !sessionLive(sess, now())) throw new HttpError(401, 'not signed in');
+    if (now() - sess.seen > 3600) {
+      sess.seen = now();
+      await this.storage.put('sess:' + sess.id, sess);
+    }
+    return sess;
+  }
+
+  // Signing out also stops the device's notifications.
+  async dropSession(id) {
+    await this.storage.delete('sess:' + id);
+    for (const [k, sub] of await this.storage.list({ prefix: 'sub:' })) if (sub.sess === id) await this.storage.delete(k);
+  }
+
+  // What is open for this approver, with the same buttons as on Telegram,
+  // and what can still be revoked.
+  async appState(sess) {
+    const t = now();
+    const def = defaultApprovers(this.env);
+    const mine = (o) => (o.approvers || def).includes(sess.approver);
+    const tx = texts((await this.config()).lang);
+    const open = [];
+    const active = [];
+    const item = (kind, o, keyboard, note) => ({
+      kind, id: o.id, text: plain(o.text) + (note ? '\n' + note : ''), created: o.created, expires: o.expires,
+      buttons: keyboard.flat().map((b) => (b.url ? { label: b.text, url: b.url } : { label: b.text, choice: b.callback_data.slice(-1) })),
+    });
+    const isOpen = (o) => o.status === 'pending' && t < o.expires;
+    for (const r of await this.list('req:')) {
+      if (!mine(r)) continue;
+      if (isOpen(r)) open.push(item('r', r, r.keyboard || []));
+      else if (r.status === 'approved' && !r.once && !r.revoked && r.grant_exp > t) {
+        active.push({ ...item('g', r, grantRevokeButton(r.id, tx).inline_keyboard), expires: r.grant_exp });
+      }
+    }
+    if (def.includes(sess.approver)) {
+      for (const [prefix, kind] of [['reg:', 'p'], ['vset:', 's'], ['vreq:', 'v'], ['enr:', 'e'], ['act:', 'x'], ['pair:', 'q']]) {
+        for (const o of await this.list(prefix)) {
+          if (isOpen(o) && o.keyboard) open.push(item(kind, o, o.keyboard));
+          const hold = kind === 'v' && o.held && !o.revoked && parseHold(o.hold);
+          if (hold && t < o.decided + hold.max) {
+            active.push({ ...item('h', o, revokeButton(o.id, tx).inline_keyboard), expires: o.decided + hold.max });
+          }
+        }
+      }
+    }
+    open.sort((a, b) => b.created - a.created);
+    active.sort((a, b) => a.expires - b.expires);
+    return json({ label: sess.label, push_key: (await this.vapid()).pub, open, active });
+  }
+
+  async appDecide(sess, r, url) {
+    const target = decisionOf(r);
+    // Denying and revoking take the session; anything that grants takes the passkey.
+    let from = { id: sess.approver, first_name: `${sess.label} (app)` };
+    if (r.choice !== 'd') {
+      const dev = await this.appAssertion(r.assertion, url, 'decide', `${sess.id}/${target}`);
+      from = { id: dev.approver, first_name: `${dev.label} (app)` };
+    }
+    const status = await this.decide(r.kind, r.id, r.choice, from);
+    if (status === 'not_allowed') throw new HttpError(403, 'not allowed');
+    return json({ status });
+  }
+
+  async appSubscribe(sess, r) {
+    const endpoint = pushEndpoint(r.endpoint);
+    const keys = r.keys || {};
+    if (!endpoint || !isB64u(keys.p256dh, 87, 87) || !isB64u(keys.auth, 22, 22)) throw new HttpError(400, 'bad subscription');
+    // One device per sign-in: a new subscription replaces the session's old one.
+    for (const [k, sub] of await this.storage.list({ prefix: 'sub:' })) if (sub.sess === sess.id) await this.storage.delete(k);
+    await this.storage.put('sub:' + b64u(await sha256(endpoint)), {
+      endpoint, p256dh: keys.p256dh, auth: keys.auth, approver: sess.approver, sess: sess.id, created: now(),
+    });
+    return json({ ok: true });
+  }
+
+  // ---------------------------------------------------------------- push
+
+  // Web Push (RFC 8030) to the approvers' app devices. The message is
+  // encrypted for each device (RFC 8291), so the push service only relays
+  // ciphertext. Returns how many devices accepted it.
+  async push(approvers, msg) {
+    const subs = [...(await this.storage.list({ prefix: 'sub:' }))].filter(([, s]) => approvers.includes(s.approver));
+    if (!subs.length) return 0;
+    const v = await this.vapid();
+    const body = new TextEncoder().encode(JSON.stringify(msg));
+    const ok = await Promise.all(subs.map(async ([k, sub]) => {
+      try {
+        const res = await fetch(sub.endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `vapid t=${await vapidJwt(v, new URL(sub.endpoint).origin, this.origin)}, k=${v.pub}`,
+            'Content-Encoding': 'aes128gcm',
+            'Content-Type': 'application/octet-stream',
+            TTL: '600',
+            Urgency: msg.silent ? 'normal' : 'high',
+          },
+          body: await encryptPush(body, b64uDecode(sub.p256dh), b64uDecode(sub.auth)),
+          signal: AbortSignal.timeout(5000),
+        });
+        // The device dropped the subscription.
+        if (res.status === 404 || res.status === 410) await this.storage.delete(k);
+        else if (!res.ok) console.error(`push failed: ${res.status}`);
+        return res.ok;
+      } catch (e) {
+        console.error(`push failed: ${e}`);
+        return false;
+      }
+    }));
+    return ok.filter(Boolean).length;
+  }
+
+  // The VAPID key pair (RFC 8292) that identifies this Worker to push services.
+  async vapid() {
+    if (!this._vapid) {
+      let v = await this.storage.get('vapid');
+      if (!v) {
+        const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+        v = { jwk: await crypto.subtle.exportKey('jwk', kp.privateKey), pub: b64u(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey))) };
+        await this.storage.put('vapid', v);
+      }
+      this._vapid = { pub: v.pub, key: await crypto.subtle.importKey('jwk', v.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']) };
+    }
+    return this._vapid;
   }
 
   // ---------------------------------------------------------------- housekeeping
@@ -1086,7 +1387,8 @@ export class State {
     const t = now();
     let next = null;
     for (const [k, v] of await this.storage.list({ prefix: 'nonce:' })) if (v.exp < t) await this.storage.delete(k);
-    for (const prefix of ['req:', 'enr:', 'act:', 'reg:', 'vreq:', 'vset:']) {
+    for (const [k, v] of await this.storage.list({ prefix: 'sess:' })) if (!sessionLive(v, t)) await this.dropSession(v.id || k.slice(5));
+    for (const prefix of ['req:', 'enr:', 'act:', 'reg:', 'vreq:', 'vset:', 'pair:']) {
       for (const [k, v] of await this.storage.list({ prefix })) {
         if (v.status === 'pending' && t >= v.expires) {
           if (prefix === 'req:') await this.expire(v);
@@ -1147,8 +1449,8 @@ class HttpError extends Error {
   }
 }
 
-function json(obj, status = 200) {
-  return new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
+function json(obj, status = 200, headers = {}) {
+  return new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 }
 
 function now() {
@@ -1380,6 +1682,7 @@ function texts(lang) {
     lang: 'en', hold_ask: 'Asks to hold it', hold: 'held', hold_idle: 'between uses', hold_revoke: 'Revoke hold', hold_revoked_by: 'Hold revoked by',
     vault_reused: 'held secret used again', vault_call: 'Call',
     window_used: 'approved window used again', uses_since: 'Uses since the last message', window_revoke: 'Revoke window', window_revoked_by: 'Window revoked by',
+    pair_title: 'Pair a device with the app', pair_code: 'Code', pair_hint: 'Only confirm if you are pairing your own device and it shows this code: it will act as you.', pair_button: 'Pair device',
     status: { revoked: 'Hold revoked', approved: 'Approved', denied: 'Denied', expired: 'Already expired', pending: 'Noted, waiting for more approvals', unknown: 'Unknown request', passkey_required: 'This server needs your passkey: use the 🔑 button' },
   };
   if (lang !== 'nl') return en;
@@ -1401,6 +1704,7 @@ function texts(lang) {
     lang: 'nl', hold_ask: 'Vraagt om vast te houden', hold: 'vastgehouden', hold_idle: 'tussen gebruik', hold_revoke: 'Intrekken', hold_revoked_by: 'Ingetrokken door',
     vault_reused: 'vastgehouden geheim opnieuw gebruikt', vault_call: 'Aanroep',
     window_used: 'goedgekeurd venster opnieuw gebruikt', uses_since: 'Keer gebruikt sinds vorige melding', window_revoke: 'Venster intrekken', window_revoked_by: 'Venster ingetrokken door',
+    pair_title: 'Apparaat koppelen aan de app', pair_code: 'Code', pair_hint: 'Bevestig alleen als je je eigen apparaat koppelt en het deze code toont: het handelt dan namens jou.', pair_button: 'Apparaat koppelen',
     status: { revoked: 'Ingetrokken', approved: 'Goedgekeurd', denied: 'Geweigerd', expired: 'Al verlopen', pending: 'Genoteerd, wacht op meer akkoorden', unknown: 'Onbekend verzoek', passkey_required: 'Deze server vraagt je passkey: gebruik de 🔑-knop' },
   };
 }
@@ -1442,6 +1746,136 @@ function b64u(bytes) {
 function b64uDecode(s) {
   const b = atob(String(s).replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((String(s).length + 3) % 4));
   return Uint8Array.from(b, (c) => c.charCodeAt(0));
+}
+
+
+// ------------------------------------------------------------------ app helpers
+
+const APP_COOKIE = '__Host-ra';
+
+// "<kind><id><choice>", as in the Telegram buttons' callback data.
+function decisionOf(r) {
+  if (!/^[rexpvshgq]$/.test(r.kind) || !isHex32(r.id) || !/^[aodb]$/.test(r.choice)) throw new HttpError(400, 'bad decision');
+  return r.kind + r.id + r.choice;
+}
+
+function isHex32(v) {
+  return typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
+}
+
+function sessionLive(s, t) {
+  return t < s.seen + APP_SESSION_IDLE && t < s.created + APP_SESSION_MAX;
+}
+
+// Telegram HTML (as built above) to plain text for the app.
+function plain(html) {
+  return String(html).replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+function asset(body, type) {
+  return new Response(body, { headers: { 'Content-Type': type, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' } });
+}
+
+function concat(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let i = 0;
+  for (const p of parts) {
+    out.set(p, i);
+    i += p.length;
+  }
+  return out;
+}
+
+// Only the browsers' own push services: this Worker posts to the address on
+// every request, so it must not be able to point anywhere else.
+function pushEndpoint(v) {
+  const known = /^(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com|[a-z0-9-]+(\.[a-z0-9-]+)*\.push\.apple\.com)$/;
+  let u;
+  try {
+    u = new URL(String(v || ''));
+  } catch {
+    return '';
+  }
+  if (u.protocol !== 'https:' || u.port || u.username || u.password || !known.test(u.hostname) || u.href.length > 1024) return '';
+  return u.href;
+}
+
+// A passkey's public key (SPKI, as getPublicKey() gives it) for its COSE algorithm.
+const PASSKEY_ALGS = {
+  '-7': [{ name: 'ECDSA', namedCurve: 'P-256' }, { name: 'ECDSA', hash: 'SHA-256' }],
+  '-8': [{ name: 'Ed25519' }, { name: 'Ed25519' }],
+  '-257': [{ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, { name: 'RSASSA-PKCS1-v1_5' }],
+};
+
+async function importPasskey(alg, spki) {
+  try {
+    return await crypto.subtle.importKey('spki', b64uDecode(spki), PASSKEY_ALGS[alg][0], false, ['verify']);
+  } catch {
+    return null;
+  }
+}
+
+async function verifyPasskey(alg, spki, sig, data) {
+  const key = await importPasskey(alg, spki);
+  if (!key) return false;
+  try {
+    // WebAuthn's ECDSA signatures are DER; WebCrypto wants r||s.
+    return await crypto.subtle.verify(PASSKEY_ALGS[alg][1], key, alg === -7 ? derToRaw(sig) : sig, data);
+  } catch {
+    return false;
+  }
+}
+
+function derToRaw(der) {
+  if (der[0] !== 0x30 || der[1] !== der.length - 2) throw new Error('bad DER signature');
+  const out = new Uint8Array(64);
+  let i = 2;
+  for (let k = 0; k < 2; k++) {
+    if (der[i] !== 0x02) throw new Error('bad DER signature');
+    const len = der[i + 1];
+    let v = der.subarray(i + 2, i + 2 + len);
+    i += 2 + len;
+    while (v.length > 32 && v[0] === 0) v = v.subarray(1);
+    if (v.length > 32) throw new Error('bad DER signature');
+    out.set(v, k * 32 + 32 - v.length);
+  }
+  if (i !== der.length) throw new Error('bad DER signature');
+  return out;
+}
+
+// VAPID (RFC 8292): a JWT for one push service, signed with the Worker's key.
+// ECDSA in WebCrypto already gives r||s, as JWT wants.
+async function vapidJwt(v, aud, contact) {
+  const enc = (o) => b64u(new TextEncoder().encode(JSON.stringify(o)));
+  const body = `${enc({ typ: 'JWT', alg: 'ES256' })}.${enc({ aud, exp: now() + 12 * 3600, sub: contact })}`;
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, v.key, new TextEncoder().encode(body));
+  return `${body}.${b64u(new Uint8Array(sig))}`;
+}
+
+async function hkdf(salt, ikm, info, len) {
+  const key = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) }, key, len * 8));
+}
+
+// Web Push message encryption (RFC 8291, aes128gcm, one record). salt and
+// sender are only given by the tests (the RFC's example).
+export async function encryptPush(plaintext, uaPublic, authSecret, salt = crypto.getRandomValues(new Uint8Array(16)), sender = null) {
+  const kp = sender || (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']));
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+  const ua = await crypto.subtle.importKey('raw', uaPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: ua }, kp.privateKey, 256));
+  const keyInfo = concat(new TextEncoder().encode('WebPush: info\0'), uaPublic, asPublic);
+  const ikmKey = await crypto.subtle.importKey('raw', ecdh, 'HKDF', false, ['deriveBits']);
+  const ikm = new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: authSecret, info: keyInfo }, ikmKey, 256));
+  const cek = await hkdf(salt, ikm, 'Content-Encoding: aes128gcm\0', 16);
+  const nonce = await hkdf(salt, ikm, 'Content-Encoding: nonce\0', 12);
+  const key = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['encrypt']);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, concat(plaintext, new Uint8Array([2]))));
+  const header = new Uint8Array(21);
+  header.set(salt);
+  new DataView(header.buffer).setUint32(16, 4096); // record size
+  header[20] = asPublic.length;
+  return concat(header, asPublic, ct);
 }
 
 // ------------------------------------------------------------------ page
@@ -2130,3 +2564,315 @@ async function releaseSecret(vault, password, info, hold) {
 </body>
 </html>
 `;
+
+// ------------------------------------------------------------------ app page
+
+// The approver app (docs/APP.md). Like the pages above it holds no secrets:
+// it signs in with a passkey and shows what the API returns.
+// No backticks, dollar-brace or single backslashes below: this is a template literal.
+const APP_PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#1f5fbf">
+<link rel="manifest" href="/app/manifest.webmanifest">
+<link rel="icon" href="/app/icon.svg" type="image/svg+xml">
+<title>Request Access</title>
+<style nonce="__NONCE__">
+  :root { color-scheme: light dark; --fg: #1b1f24; --muted: #5d6670; --bg: #f6f7f9; --card: #fff; --line: #dde1e6; --ok: #1a7f37; --bad: #b42318; --accent: #1f5fbf; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e8eaed; --muted: #9aa3ad; --bg: #111418; --card: #1a1e24; --line: #2c323a; --ok: #4ac26b; --bad: #f1707a; --accent: #3d7be0; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 30rem; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
+  header { display: flex; align-items: center; gap: .6rem; margin: 0 0 1rem; }
+  header img { width: 2rem; height: 2rem; border-radius: 7px; }
+  h1 { font-size: 1.25rem; margin: 0; flex: 1; }
+  h2 { font-size: .8rem; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 1.5rem 0 .6rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin: 0 0 .75rem; }
+  .text { margin: 0 0 .35rem; white-space: pre-line; overflow-wrap: anywhere; }
+  .text::first-line { font-weight: 600; }
+  .when { margin: 0 0 .75rem; color: var(--muted); font-size: .88rem; }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .row button { flex: 1 1 9rem; margin: 0; }
+  button { display: block; width: 100%; padding: .8rem 1rem; margin: 0 0 .6rem; font: inherit; font-weight: 600; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.link { width: auto; display: inline; padding: .3rem 0; border: 0; background: none; color: var(--muted); font-weight: 400; text-decoration: underline; }
+  button:disabled { opacity: .5; cursor: default; }
+  label { display: block; margin: 0 0 .3rem; color: var(--muted); font-size: .9rem; }
+  input { display: block; width: 100%; padding: .75rem .85rem; margin: 0 0 .8rem; font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+  .code { font: 700 2rem/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; text-align: center; margin: .5rem 0 1rem; }
+  .empty { color: var(--muted); margin: 0 0 .75rem; }
+  #msg { min-height: 1.5rem; margin: .5rem 0 0; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); font-size: .9rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header><img src="/app/icon.svg" alt=""><h1>Request Access</h1></header>
+  <section id="out" hidden>
+    <p id="intro"></p>
+    <button id="login" class="primary"></button>
+    <div id="pairbox" class="card">
+      <label for="devname" id="devlabel"></label>
+      <input id="devname" maxlength="40" autocomplete="off">
+      <button id="pair"></button>
+    </div>
+    <div id="pairwait" class="card" hidden><p id="pairtext"></p><div class="code" id="code"></div></div>
+  </section>
+  <section id="in" hidden>
+    <button id="notify" class="primary" hidden></button>
+    <h2 id="opentitle"></h2>
+    <div id="open"></div>
+    <h2 id="activetitle"></h2>
+    <div id="active"></div>
+    <p class="muted"><span id="who"></span> <button id="logout" class="link"></button></p>
+  </section>
+  <p id="msg" role="status"></p>
+</main>
+<script nonce="__NONCE__">
+(function () {
+  var LANG = '__LANG__';
+  var T = {
+    en: {
+      intro: 'Approve access requests from this device. First time here? Pair it, then sign in.',
+      login: 'Sign in with passkey', pair: 'Pair this device', devlabel: 'Name of this device',
+      pairtext: 'Confirm this code on Telegram, or in the app on a device that is already paired:',
+      paired: 'Paired. Now sign in with the passkey you just created.', pair_denied: 'Pairing was denied.', pair_expired: 'Pairing expired. Try again.',
+      open: 'Open requests', active: 'Active, can be revoked', nothing: 'Nothing open.', none_active: 'Nothing active.',
+      notify: 'Turn on notifications', notify_blocked: 'Notifications are blocked in the browser settings for this site.',
+      notify_unsupported: 'This browser cannot receive push notifications.', notify_on: 'Notifications are on.',
+      expires: 'Expires ', until: 'Until ', who: 'Signed in on', logout: 'Sign out',
+      cancelled: 'Cancelled or not allowed. Try again.', unsupported: 'This browser cannot use passkeys.', failed: 'Failed: ',
+      status: { approved: 'Approved', denied: 'Denied', revoked: 'Revoked', expired: 'Already expired', pending: 'Noted, waiting for more approvals', unknown: 'Already handled', passkey_required: 'This server needs your passkey: use the 🔑 button' }
+    },
+    nl: {
+      intro: 'Keur toegangsverzoeken goed vanaf dit apparaat. De eerste keer? Koppel het en log daarna in.',
+      login: 'Inloggen met passkey', pair: 'Dit apparaat koppelen', devlabel: 'Naam van dit apparaat',
+      pairtext: 'Bevestig deze code in Telegram, of in de app op een apparaat dat al gekoppeld is:',
+      paired: 'Gekoppeld. Log nu in met de passkey die je net hebt aangemaakt.', pair_denied: 'Koppelen is geweigerd.', pair_expired: 'Koppelen is verlopen. Probeer het opnieuw.',
+      open: 'Open verzoeken', active: 'Actief, kan worden ingetrokken', nothing: 'Niets open.', none_active: 'Niets actief.',
+      notify: 'Meldingen aanzetten', notify_blocked: 'Meldingen zijn voor deze site geblokkeerd in de browserinstellingen.',
+      notify_unsupported: 'Deze browser kan geen pushmeldingen ontvangen.', notify_on: 'Meldingen staan aan.',
+      expires: 'Verloopt ', until: 'Tot ', who: 'Ingelogd op', logout: 'Uitloggen',
+      cancelled: 'Geannuleerd of niet toegestaan. Probeer opnieuw.', unsupported: 'Deze browser kan geen passkeys gebruiken.', failed: 'Mislukt: ',
+      status: { approved: 'Goedgekeurd', denied: 'Geweigerd', revoked: 'Ingetrokken', expired: 'Al verlopen', pending: 'Genoteerd, wacht op meer akkoorden', unknown: 'Al afgehandeld', passkey_required: 'Deze server vraagt je passkey: gebruik de 🔑-knop' }
+    }
+  };
+  var t = T[LANG] || T.en;
+  var $ = function (s) { return document.getElementById(s); };
+  var state = null, pushTried = false;
+  document.documentElement.lang = LANG === 'nl' ? 'nl' : 'en';
+  $('intro').textContent = t.intro; $('login').textContent = t.login; $('pair').textContent = t.pair;
+  $('devlabel').textContent = t.devlabel; $('pairtext').textContent = t.pairtext; $('notify').textContent = t.notify;
+  $('opentitle').textContent = t.open; $('activetitle').textContent = t.active; $('logout').textContent = t.logout;
+  var ua = navigator.userAgent;
+  $('devname').value = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iPhone' : /Windows/.test(ua) ? 'Windows' : /Mac/.test(ua) ? 'Mac' : 'Linux';
+
+  function b64u(buf) {
+    var s = '', b = new Uint8Array(buf);
+    for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s).replace(/[+]/g, '-').replace(/[/]/g, '_').replace(/=+$/, '');
+  }
+  function unb64u(s) {
+    var b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+    return Uint8Array.from(b, function (c) { return c.charCodeAt(0); });
+  }
+  function msg(text, cls) { var m = $('msg'); m.textContent = text || ''; m.className = cls || ''; }
+  function busy(on) { document.querySelectorAll('button').forEach(function (b) { b.disabled = on; }); }
+  function failed(e) {
+    busy(false);
+    msg(e && e.name === 'NotAllowedError' ? t.cancelled : t.failed + ((e && e.message) || e), 'bad');
+  }
+  function clock(s) { return new Date(s * 1000).toLocaleTimeString(LANG === 'nl' ? 'nl-NL' : 'en-GB', { hour: '2-digit', minute: '2-digit' }); }
+  async function api(path, body) {
+    var res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) { var e = new Error(data.error || res.status); e.status = res.status; throw e; }
+    return data;
+  }
+
+  // Passkeys this browser paired, so the prompt offers those first.
+  function known() { try { return JSON.parse(localStorage.getItem('ra-passkeys') || '[]'); } catch (e) { return []; } }
+  async function sign(purpose, extra) {
+    if (!window.PublicKeyCredential) throw new Error(t.unsupported);
+    var c = await api('/app/api/challenge', Object.assign({ purpose: purpose }, extra));
+    var cred = await navigator.credentials.get({ publicKey: {
+      challenge: unb64u(c.challenge), rpId: location.hostname, userVerification: 'required', timeout: 120000,
+      allowCredentials: known().map(function (id) { return { type: 'public-key', id: unb64u(id) }; })
+    } });
+    return {
+      id: b64u(cred.rawId), client_data_json: b64u(cred.response.clientDataJSON),
+      authenticator_data: b64u(cred.response.authenticatorData), signature: b64u(cred.response.signature)
+    };
+  }
+
+  async function login() {
+    busy(true); msg('');
+    try { await api('/app/api/login', { assertion: await sign('login') }); busy(false); await refresh(); } catch (e) { failed(e); }
+  }
+
+  async function pair() {
+    busy(true); msg('');
+    try {
+      if (!window.PublicKeyCredential) throw new Error(t.unsupported);
+      var c = await api('/app/api/challenge', { purpose: 'pair' });
+      var user = new Uint8Array(16); crypto.getRandomValues(user);
+      var name = $('devname').value.trim() || 'app';
+      var cred = await navigator.credentials.create({ publicKey: {
+        rp: { id: location.hostname, name: 'Request Access' },
+        user: { id: user, name: 'app (' + name + ')', displayName: 'Request Access app (' + name + ')' },
+        challenge: unb64u(c.challenge),
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -8 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+        attestation: 'none', timeout: 120000
+      } });
+      if (typeof cred.response.getPublicKey !== 'function') throw new Error(t.unsupported);
+      var id = b64u(cred.rawId);
+      var r = await api('/app/api/pair', { label: name, registration: {
+        id: id, alg: cred.response.getPublicKeyAlgorithm(), public_key: b64u(cred.response.getPublicKey()),
+        client_data_json: b64u(cred.response.clientDataJSON)
+      } });
+      $('pairbox').hidden = true; $('pairwait').hidden = false; $('code').textContent = r.code;
+      for (;;) {
+        await new Promise(function (ok) { setTimeout(ok, 2000); });
+        var s = await api('/app/api/pair/status', { id: r.id });
+        if (s.status === 'pending') continue;
+        $('pairwait').hidden = true; $('pairbox').hidden = false; busy(false);
+        if (s.status === 'approved') {
+          localStorage.setItem('ra-passkeys', JSON.stringify(known().concat([id])));
+          msg(t.paired, 'ok');
+        } else msg(s.status === 'denied' ? t.pair_denied : t.pair_expired, 'bad');
+        return;
+      }
+    } catch (e) { $('pairwait').hidden = true; $('pairbox').hidden = false; failed(e); }
+  }
+
+  async function decide(item, choice) {
+    busy(true); msg('');
+    try {
+      var body = { kind: item.kind, id: item.id, choice: choice };
+      if (choice !== 'd') body.assertion = await sign('decide', body);
+      var r = await api('/app/api/decide', body);
+      busy(false);
+      msg(t.status[r.status] || r.status, r.status === 'approved' || r.status === 'pending' ? 'ok' : '');
+    } catch (e) { failed(e); }
+    refresh();
+  }
+
+  function card(item, when) {
+    var d = document.createElement('div'); d.className = 'card';
+    var p = document.createElement('p'); p.className = 'text'; p.textContent = item.text; d.append(p);
+    var w = document.createElement('p'); w.className = 'when'; w.textContent = when + clock(item.expires); d.append(w);
+    var row = document.createElement('div'); row.className = 'row';
+    item.buttons.forEach(function (b, i) {
+      var btn = document.createElement('button');
+      btn.textContent = b.label;
+      if (i === 0 && b.choice !== 'd') btn.className = 'primary';
+      btn.addEventListener('click', function () {
+        if (b.url) { if (new URL(b.url, location.href).origin === location.origin) location.href = b.url; }
+        else decide(item, b.choice);
+      });
+      row.append(btn);
+    });
+    d.append(row);
+    return d;
+  }
+  function list(el, items, when, empty) {
+    el.textContent = '';
+    if (!items.length) { var p = document.createElement('p'); p.className = 'empty'; p.textContent = empty; el.append(p); }
+    items.forEach(function (it) { el.append(card(it, when)); });
+  }
+
+  async function refresh() {
+    try { state = await api('/app/api/state'); } catch (e) {
+      if (e.status !== 401) return msg(t.failed + e.message, 'bad');
+      state = null; $('in').hidden = true; $('out').hidden = false; return;
+    }
+    $('out').hidden = true; $('in').hidden = false;
+    $('who').textContent = t.who + ' ' + state.label + '.';
+    list($('open'), state.open, t.expires, t.nothing);
+    list($('active'), state.active, t.until, t.none_active);
+    // Once per start; the button asks for permission (that needs a tap).
+    if (pushTried || !('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    pushTried = true;
+    if (Notification.permission === 'granted') subscribe().catch(function (e) { msg(t.failed + e.message, 'bad'); });
+    else $('notify').hidden = false;
+  }
+
+  // Registers this device for push (again on every start: the server keeps
+  // one entry per device and ties it to this sign-in).
+  async function subscribe() {
+    var reg = await navigator.serviceWorker.register('/app/sw.js', { scope: '/app/' });
+    await navigator.serviceWorker.ready;
+    var sub = await reg.pushManager.getSubscription();
+    var key = sub && sub.options.applicationServerKey;
+    if (sub && (!key || b64u(key) !== state.push_key)) { await sub.unsubscribe(); sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64u(state.push_key) });
+    await api('/app/api/push', sub.toJSON());
+    $('notify').hidden = true;
+  }
+
+  $('notify').addEventListener('click', async function () {
+    var perm = await Notification.requestPermission();
+    if (perm === 'granted') { try { await subscribe(); msg(t.notify_on, 'ok'); } catch (e) { failed(e); } }
+    else msg(perm === 'denied' ? t.notify_blocked : t.notify_unsupported, 'bad');
+  });
+  $('login').addEventListener('click', login);
+  $('pair').addEventListener('click', pair);
+  $('logout').addEventListener('click', async function () {
+    try {
+      await api('/app/api/logout', {});
+      var reg = 'serviceWorker' in navigator && await navigator.serviceWorker.getRegistration('/app/');
+      var sub = reg && await reg.pushManager.getSubscription();
+      if (sub) await sub.unsubscribe();
+    } catch (e) {}
+    msg(''); pushTried = false; refresh();
+  });
+  if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', function () { refresh(); });
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') refresh(); });
+  setInterval(function () { if (state && document.visibilityState === 'visible') refresh(); }, 5000);
+  refresh();
+})();
+</script>
+</body>
+</html>
+`;
+
+// Shows the notification (the Worker encrypted it for this device) and
+// brings the app forward when it is tapped.
+const APP_SW = `self.addEventListener('install', function () { self.skipWaiting(); });
+self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
+self.addEventListener('push', function (e) {
+  var d = {};
+  try { d = e.data.json(); } catch (x) {}
+  e.waitUntil(Promise.all([
+    self.registration.showNotification(d.title || 'Request Access', { tag: d.tag, silent: !!d.silent, icon: '/app/icon.svg', data: { url: '/app/' } }),
+    self.clients.matchAll({ type: 'window' }).then(function (cs) { cs.forEach(function (c) { c.postMessage('refresh'); }); })
+  ]));
+});
+self.addEventListener('notificationclick', function (e) {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (cs) {
+    for (var i = 0; i < cs.length; i++) {
+      if (new URL(cs[i].url).pathname.indexOf('/app/') === 0 && 'focus' in cs[i]) { cs[i].postMessage('refresh'); return cs[i].focus(); }
+    }
+    return self.clients.openWindow('/app/');
+  }));
+});
+`;
+
+const APP_MANIFEST = JSON.stringify({
+  name: 'Request Access',
+  short_name: 'Access',
+  start_url: '/app/',
+  scope: '/app/',
+  display: 'standalone',
+  background_color: '#111418',
+  theme_color: '#1f5fbf',
+  icons: [{ src: '/app/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
+});
+
+const APP_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="#1f5fbf"/><circle cx="196" cy="256" r="76" fill="none" stroke="#fff" stroke-width="36"/><path d="M272 256h150M370 256v62M318 256v46" fill="none" stroke="#fff" stroke-width="36" stroke-linecap="round"/></svg>`;
