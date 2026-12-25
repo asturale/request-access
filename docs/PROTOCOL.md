@@ -36,6 +36,7 @@ remembered for 10 minutes; a reused nonce is rejected with 409.
 | POST   | `/v1/admin/actions`        | admin  | `{action: "set_config", config, nonce}` or `{action: "remove_host", name, nonce}` → `{id}` |
 | GET    | `/v1/admin/actions/<id>`   | admin  | `{status}` |
 | POST   | `/telegram/webhook`        | secret | Telegram updates (`X-Telegram-Bot-Api-Secret-Token`) |
+| *      | `/app/...`                 | app    | the approver app and its API, see [APP.md](APP.md) |
 | POST   | `/v1/passkey/register`     | host   | `{label, challenge, rp_id, exclude?, nonce}` → `{id, expires}`; link on Telegram |
 | GET    | `/v1/passkey/register/<id>?wait=N` | host | `{status, registration?}` |
 | GET    | `/approve/<id>`, `/register/<id>` | none | the passkey pages |
