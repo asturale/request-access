@@ -1809,7 +1809,8 @@ function concat(...parts) {
 // Only the browsers' own push services: this Worker posts to the address on
 // every request, so it must not be able to point anywhere else.
 function pushEndpoint(v) {
-  const known = /^(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com|[a-z0-9-]+(\.[a-z0-9-]+)*\.push\.apple\.com)$/;
+  // jmt17.google.com: the GCM endpoint Chromium calls staging, which Brave hands out.
+  const known = /^(fcm\.googleapis\.com|jmt17\.google\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com|[a-z0-9-]+(\.[a-z0-9-]+)*\.push\.apple\.com)$/;
   let u;
   try {
     u = new URL(String(v || ''));

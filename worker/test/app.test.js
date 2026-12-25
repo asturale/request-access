@@ -253,6 +253,10 @@ test('push: subscribe, an encrypted notification per request, deciding in the ap
   const refused = await api('/app/api/push', { endpoint: 'https://permanently-removed.invalid/fcm/send/x', keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } }, cookie);
   assert.deepEqual([refused.status, refused.data.error], [400, 'unsupported push service: permanently-removed.invalid']);
   assert.equal((await api('/app/api/push/test', {}, cookie)).data.sent, 0, 'nothing to send to yet');
+  // The endpoint Brave hands out is accepted; other google.com hosts are not.
+  const keys = { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) };
+  assert.equal((await api('/app/api/push', { endpoint: 'https://jmt17.google.com/fcm/send/x', keys }, cookie)).status, 200);
+  assert.equal((await api('/app/api/push', { endpoint: 'https://accounts.google.com/x', keys }, cookie)).status, 400);
   assert.equal((await api('/app/api/push', { endpoint: ENDPOINT, keys: { p256dh: b64u(ua.getPublicKey()), auth: b64u(uaAuth) } })).status, 401);
   const state0 = await api('/app/api/state', undefined, cookie);
   assert.equal(state0.status, 200);
