@@ -69,7 +69,10 @@ request-access setup --update --android-app com.example.requestaccess:AB:CD:...:
 ```
 
 The Worker then serves `/.well-known/assetlinks.json`. The value is kept by
-later `--update` runs. With notification delegation on, notifications show
+later `--update` runs; to remove it, delete the `ANDROID_APP` secret of the
+Worker in the Cloudflare dashboard. Use a signing key only you control: the
+file vouches for the whole origin, so Android opens approval and vault links in
+any app signed with that key. With notification delegation on, notifications show
 under the app's name with their own channel, if the browser supports it.
 
 ## API

@@ -91,6 +91,9 @@ type SetupOptions struct {
 var androidApp = regexp.MustCompile(`^[A-Za-z]\w*(\.[A-Za-z]\w*)+:([0-9A-F]{2}:){31}[0-9A-F]{2}$`)
 
 func Setup(o SetupOptions) error {
+	if o.AndroidApp != "" && !o.Update {
+		return errors.New("--android-app only works with --update")
+	}
 	cf := &cloudflare.Client{Token: o.CFToken, AccountID: o.AccountID}
 	if o.Update {
 		cfg, err := Load()

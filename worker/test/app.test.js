@@ -192,7 +192,8 @@ test('the app page and its files', async () => {
     assert.equal(res.headers.get('content-type'), type);
     await res.arrayBuffer();
   }
-  assert.equal((await api('/app/api/state')).status, 401);  // The Android wrapper (TWA) is vouched for by the configured package and key.
+  assert.equal((await api('/app/api/state')).status, 401);
+  // The Android wrapper (TWA) is vouched for by the configured package and key.
   const links = await mf.dispatchFetch(ORIGIN + '/.well-known/assetlinks.json');
   assert.deepEqual(await links.json(), [{
     relation: ['delegate_permission/common.handle_all_urls'],
