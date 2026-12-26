@@ -56,6 +56,22 @@ A push counts as delivered once the push service accepts it,
 even if the device is off; without Telegram, such a request waits until it
 expires instead of failing at once.
 
+## Android app (TWA)
+
+The app can be wrapped in a Trusted Web Activity, for example with
+[Bubblewrap](https://github.com/GoogleChromeLabs/bubblewrap) (host: your
+Worker, start URL `/app/`, notifications on). Android only drops the URL bar
+when the site vouches for the app, so tell the Worker the package name and the
+SHA-256 fingerprint of the signing certificate:
+
+```sh
+request-access setup --update --android-app com.example.requestaccess:AB:CD:...:EF
+```
+
+The Worker then serves `/.well-known/assetlinks.json`. The value is kept by
+later `--update` runs. With notification delegation on, notifications show
+under the app's name with their own channel, if the browser supports it.
+
 ## API
 
 All under `/app/api/`. POSTs must come from the app's own origin (`Origin`

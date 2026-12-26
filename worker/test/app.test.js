@@ -46,6 +46,7 @@ before(async () => {
       APPROVER_IDS: String(APPROVER),
       SIGNING_KEY: b64u(signing.privateKey.export({ format: 'der', type: 'pkcs8' })),
       ADMIN_KEYS: '',
+      ANDROID_APP: 'org.example.app:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB',
     },
     outboundService: async (req) => {
       const url = new URL(req.url);
@@ -191,7 +192,12 @@ test('the app page and its files', async () => {
     assert.equal(res.headers.get('content-type'), type);
     await res.arrayBuffer();
   }
-  assert.equal((await api('/app/api/state')).status, 401);
+  assert.equal((await api('/app/api/state')).status, 401);  // The Android wrapper (TWA) is vouched for by the configured package and key.
+  const links = await mf.dispatchFetch(ORIGIN + '/.well-known/assetlinks.json');
+  assert.deepEqual(await links.json(), [{
+    relation: ['delegate_permission/common.handle_all_urls'],
+    target: { namespace: 'android_app', package_name: 'org.example.app', sha256_cert_fingerprints: ['AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB'] },
+  }]);
 });
 
 test('pairing a device needs a confirmed code', async () => {
