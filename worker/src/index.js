@@ -97,6 +97,8 @@ export class State {
 
     // The approver app: its own sign-in (passkey + cookie), see docs/APP.md.
     if (p === '/app' || p.startsWith('/app/')) return this.app(request, url);
+    // Lets an Android wrapper of the app (TWA) open it without a URL bar.
+    if (m === 'GET' && p === '/.well-known/assetlinks.json') return assetLinks(this.env.ANDROID_APP);
 
     // Everything below requires a signed request.
     const body = m === 'GET' ? '' : await request.text();
@@ -1466,6 +1468,16 @@ class HttpError extends Error {
     this.status = status;
   }
 }
+// ANDROID_APP is "<package>:<sha256 cert fingerprint>", set by `setup --android-app`.
+function assetLinks(app) {
+  const m = /^([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+):((?:[0-9A-F]{2}:){31}[0-9A-F]{2})$/.exec(app || '');
+  if (!m) return json({ error: 'not found' }, 404);
+  return json([{
+    relation: ['delegate_permission/common.handle_all_urls'],
+    target: { namespace: 'android_app', package_name: m[1], sha256_cert_fingerprints: [m[2]] },
+  }]);
+}
+
 
 function json(obj, status = 200, headers = {}) {
   return new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json', ...headers } });

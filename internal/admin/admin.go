@@ -82,12 +82,18 @@ type SetupOptions struct {
 	BotToken   string
 	ApproverID string // Telegram user id; also the chat the bot writes to
 	Lang       string
-	Update     bool // redeploy the script only, keep keys and secrets
-	Replace    bool // set up again over an existing worker (new keys; hosts must re-enroll)
+	Update     bool   // redeploy the script only, keep keys and secrets
+	Replace    bool   // set up again over an existing worker (new keys; hosts must re-enroll)
+	AndroidApp string // with Update: "<package>:<SHA-256 fingerprint>", served as assetlinks.json
 	Out        func(format string, a ...any)
 }
 
+var androidApp = regexp.MustCompile(`^[A-Za-z]\w*(\.[A-Za-z]\w*)+:([0-9A-F]{2}:){31}[0-9A-F]{2}$`)
+
 func Setup(o SetupOptions) error {
+	if o.AndroidApp != "" && !o.Update {
+		return errors.New("--android-app only works with --update")
+	}
 	cf := &cloudflare.Client{Token: o.CFToken, AccountID: o.AccountID}
 	if o.Update {
 		cfg, err := Load()
@@ -103,8 +109,16 @@ func Setup(o SetupOptions) error {
 		if err := cf.ResolveAccount(); err != nil {
 			return err
 		}
+		// A secret binding only so later updates keep it; the value is public.
+		var secrets map[string]string
+		if o.AndroidApp != "" {
+			if !androidApp.MatchString(o.AndroidApp) {
+				return errors.New("--android-app must be <package>:<SHA-256 fingerprint as AA:BB:...>")
+			}
+			secrets = map[string]string{"ANDROID_APP": o.AndroidApp}
+		}
 		o.Out("Uploading worker %q...\n", o.WorkerName)
-		return cf.Deploy(cloudflare.DeployOptions{Name: o.WorkerName, Script: worker.Script})
+		return cf.Deploy(cloudflare.DeployOptions{Name: o.WorkerName, Script: worker.Script, Secrets: secrets})
 	}
 
 	if o.BotToken == "" || o.ApproverID == "" {

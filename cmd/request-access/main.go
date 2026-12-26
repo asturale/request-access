@@ -25,6 +25,7 @@ const usage = `request-access -- approve SSH logins and sudo with a tap on Teleg
 Admin (on your own machine):
   setup     --cf-token T --bot-token B --approver ID [--name request-access] [--lang en|nl] [--account-id A]
   setup     --update --cf-token T        redeploy the worker script (after an upgrade)
+            [--android-app PKG:SHA256]   also let this Android app (TWA) open /app/
   setup     --replace ...                set up again over an existing worker (new keys)
   config                                 show server settings
   config    key=value ...                change settings (confirmed on Telegram), e.g.
@@ -176,6 +177,7 @@ func cmdSetup(args []string) error {
 	lang := fs.String("lang", "en", "message language: en or nl")
 	update := fs.Bool("update", false, "redeploy the worker script only")
 	replace := fs.Bool("replace", false, "set up again over an existing worker (new keys; servers must re-enroll)")
+	android := fs.String("android-app", "", "with --update: package:SHA-256 cert fingerprint of an Android app (TWA) of /app/")
 	fs.Parse(args)
 	if *token == "" {
 		return fmt.Errorf("--cf-token (or CLOUDFLARE_API_TOKEN) is required")
@@ -186,7 +188,7 @@ func cmdSetup(args []string) error {
 	}
 	return admin.Setup(admin.SetupOptions{
 		CFToken: *token, AccountID: *account, WorkerName: n, BotToken: *bot,
-		ApproverID: *approver, Lang: *lang, Update: *update, Replace: *replace, Out: printf,
+		ApproverID: *approver, Lang: *lang, Update: *update, Replace: *replace, AndroidApp: *android, Out: printf,
 	})
 }
 
